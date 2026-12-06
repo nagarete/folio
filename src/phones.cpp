@@ -48,6 +48,7 @@ QString mountPath(GMount *mount) {
     return path;
 }
 
+// The icon's names, letting go of the icon (GIO hands over a reference).
 QStringList iconNames(GIcon *icon) {
     QStringList names;
     if (icon && G_IS_THEMED_ICON(icon))
@@ -189,6 +190,8 @@ Phones::Phones(QObject *parent) : QObject(parent) {
 }
 
 Phones::~Phones() {
+    if (!m_monitor)
+        return;
     g_signal_handlers_disconnect_by_data(m_monitor, this);
     g_object_unref(m_monitor);
 }
@@ -265,7 +268,8 @@ void Phones::mount(const QString &uri) {
         const QString path = mount ? mountPath(mount) : QString();
         if (mount)
             g_object_unref(mount);
-        emit mounted(uri, path, path.isEmpty() ? tr("%1 is no longer there.").arg(uri) : QString());
+        // Places prefixes the phone's name.
+        emit mounted(uri, path, path.isEmpty() ? tr("The drive was changed or removed.") : QString());
         return;
     }
     // GVfs asks nothing of a phone (the phone itself asks, on its screen, to

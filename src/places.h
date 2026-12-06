@@ -142,7 +142,12 @@ private:
     void mountsRead();
     // The drives and the phones together are the sidebar's devices.
     void showDevices();
+    // Watches `phones` for the sidebar (GIO's, or a test's stand-in).
+    void watchPhones(Phones *phones);
+    QVariantMap phoneRow(const QString &uri) const;
     void refreshPhones();
+    void phoneMounted(const QString &uri, const QString &path, const QString &error);
+    void phoneReleased(const QString &uri, const QString &error);
     void mountPhone(const QString &uri);
     void releasePhone(const QVariantMap &phone);
     void refreshPinned();
@@ -160,8 +165,8 @@ private:
     bool m_realHome;
     QVariantList m_places, m_pinned, m_views, m_devices;
     QVariantList m_drives, m_phones;
-    // GIO's phones and cameras, watched only for the real home (not in
-    // tests).
+    // GIO's phones and cameras, watched only for the real home; tests
+    // hand in a stand-in.
     Phones *m_phoneMonitor = nullptr;
     // Phones being released, by address, and the folder each was at.
     QHash<QString, QString> m_releasingPhones;

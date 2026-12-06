@@ -34,7 +34,7 @@ public:
     ~Phones() override;
 
     // Every phone and camera plugged in, mounted or not.
-    QList<Device> devices() const;
+    virtual QList<Device> devices() const;
 
     // Whether GVfs reaches `uri` over MTP or PTP (gphoto2): a phone or a
     // camera, never a drive.
@@ -45,15 +45,20 @@ public:
 
     // Mounts the phone at `uri`; `mounted` says where it landed, or why it
     // couldn't (an empty folder and an empty error when it was called off).
-    void mount(const QString &uri);
+    virtual void mount(const QString &uri);
     // Ejects the phone at `uri` when GIO can, otherwise unmounts it;
     // `released` carries the error, if any.
-    void release(const QString &uri);
+    virtual void release(const QString &uri);
 
 signals:
     void changed();
     void mounted(const QString &uri, const QString &path, const QString &error);
     void released(const QString &uri, const QString &error);
+
+protected:
+    // A stand-in's (in tests), which watches nothing and reaches no GIO.
+    struct Unwatched {};
+    Phones(Unwatched, QObject *parent) : QObject(parent) {}
 
 private:
     // GIO's C callbacks, in phones.cpp.
