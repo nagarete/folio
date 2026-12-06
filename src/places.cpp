@@ -145,8 +145,40 @@ Places::Places(const QString &home, QObject *parent)
     connect(&m_mounts, &QFutureWatcherBase::finished, this, &Places::mountsRead);
     m_poll.setInterval(15000);
     connect(&m_poll, &QTimer::timeout, this, &Places::refresh);
-    if (m_realHome)
+    if (m_realHome) {
         m_poll.start();
+        // Phones and cameras aren't polled: GIO says when one comes or goes.
+        m_phoneMonitor = new Phones(this);
+        connect(m_phoneMonitor, &Phones::changed, this, &Places::refreshPhones);
+        connect(m_phoneMonitor, &Phones::mounted, this, [this](const QString &uri, const QString &path, const QString &error) {
+            QString name = uri;
+            for (const QVariant &d : std::as_const(m_devices))
+                if (d.toMap().value("identity").toString() == uri)
+                    name = d.toMap().value("name").toString();
+            m_mounting.remove(uri);
+            emit mountingChanged();
+            refreshPhones();
+            if (!error.isEmpty())
+                emit failed(tr("Couldn't mount %1: %2").arg(name, error));
+            emit mounted(uri, path, uri, {});
+        });
+        connect(m_phoneMonitor, &Phones::released, this, [this](const QString &uri, const QString &error) {
+            QString name = uri;
+            bool ejected = false;
+            for (const QVariant &d : std::as_const(m_devices)) {
+                if (d.toMap().value("identity").toString() == uri) {
+                    name = d.toMap().value("name").toString();
+                    ejected = d.toMap().value("release").toString() == "eject";
+                }
+            }
+            m_releasingRoots.remove(m_releasingPhones.take(uri));
+            refreshPhones();
+            if (!error.isEmpty())
+                emit failed(ejected ? tr("Couldn't eject %1: %2").arg(name, error)
+                                    : tr("Couldn't unmount %1: %2").arg(name, error));
+        });
+        refreshPhones();
+    }
     refresh();
 }
 
@@ -792,14 +824,77 @@ void Places::refreshDevices() {
 }
 
 void Places::mountsRead() {
-    QList<Mount> mounts = m_mounts.result();
-    const QVariantList devices = physicalDrives(mounts);
+    m_drives = physicalDrives(m_mounts.result());
+    showDevices();
+    if (std::exchange(m_rereadMounts, false))
+        refreshDevices();
+}
+
+void Places::showDevices() {
+    const QVariantList devices = m_drives + m_phones;
     if (devices != m_devices) {
         m_devices = devices;
         emit changed();
     }
-    if (std::exchange(m_rereadMounts, false))
-        refreshDevices();
+}
+
+QVariantList Places::phoneRows(const QList<Phones::Device> &phones) {
+    QVariantList rows;
+    for (const Phones::Device &phone : phones) {
+        // Nameless, it goes by GVfs's name for the device, as written there
+        // (QUrl would lower its case).
+        const QString name = phone.name.isEmpty() ? phone.uri.section('/', 2, 2) : phone.name;
+        QVariantMap row{{"name", name}, {"path", phone.path}, {"icon", Phones::glyph(phone.uri, phone.icons)},
+                        {"release", QString()}, {"free", qint64(-1)}, {"identity", phone.uri}, {"phone", true}};
+        if (phone.path.isEmpty())
+            row.insert("volume", phone.uri);
+        else
+            row.insert("release", phone.canEject ? "eject" : phone.canUnmount ? "unmount" : "");
+        rows << row;
+    }
+    return rows;
+}
+
+void Places::refreshPhones() {
+    if (!m_phoneMonitor)
+        return;
+    m_phones = phoneRows(m_phoneMonitor->devices());
+    showDevices();
+}
+
+void Places::mountPhone(const QString &uri) {
+    if (m_mounting.contains(uri))
+        return;
+    QVariantMap phone;
+    for (const QVariant &d : std::as_const(m_devices))
+        if (d.toMap().value("phone").toBool() && d.toMap().value("identity").toString() == uri)
+            phone = d.toMap();
+    // Mounted since the row was drawn: it opens.
+    if (!phone.isEmpty() && !phone.value("path").toString().isEmpty()) {
+        emit mounted(uri, phone.value("path").toString(), uri, {});
+        return;
+    }
+    if (phone.isEmpty() || !m_phoneMonitor) {
+        emit failed(tr("%1 is no longer there.").arg(phone.value("name", uri.section('/', 2, 2)).toString()));
+        emit mounted(uri, {}, uri, {});
+        refreshPhones();
+        return;
+    }
+    m_mounting.insert(uri, {uri, {}});
+    emit mountingChanged();
+    m_phoneMonitor->mount(uri);
+}
+
+void Places::releasePhone(const QVariantMap &phone) {
+    const QString uri = phone.value("identity").toString();
+    const QString path = phone.value("path").toString();
+    if (!m_phoneMonitor || path.isEmpty() || m_releasingPhones.contains(uri) || m_mounting.contains(uri))
+        return;
+    // Folio leaves it first, so it isn't what keeps the phone busy.
+    leave(path);
+    m_releasingRoots.insert(path);
+    m_releasingPhones.insert(uri, path);
+    m_phoneMonitor->release(uri);
 }
 
 void Places::leave(const QString &root) {
@@ -823,6 +918,10 @@ void Places::eject(const QString &path, const QString &expectedIdentity) {
     if (release.isEmpty() || identity.isEmpty() || identity != expectedIdentity
         || m_releasingRoots.contains(path) || m_releasingIdentities.contains(identity))
         return;
+    if (drive.value("phone").toBool()) {
+        releasePhone(drive);
+        return;
+    }
     const bool ejecting = release == "eject";
     const QString name = drive.value("name").toString();
     const QString selectedFilesystem = drive.value("filesystem").toString();
@@ -948,6 +1047,11 @@ QVariantMap Places::mounting() const {
 void Places::mount(const QString &volume, const QString &expectedIdentity, const QString &expectedVolumeKey) {
     if (volume.isEmpty())
         return;
+    // A phone or camera is mounted by GVfs, not UDisks.
+    if (Phones::isPhone(volume)) {
+        mountPhone(volume);
+        return;
+    }
     if (m_mounting.contains(volume)) {
         // Join an in-flight mount only for the same disk and filesystem; a
         // stale menu for a replaced disk or reused dm-N resolves empty.
