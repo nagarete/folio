@@ -45,15 +45,17 @@ public:
 
     // Mounts the phone at `uri`; `mounted` says where it landed, or why it
     // couldn't (an empty folder and an empty error when it was called off).
-    virtual void mount(const QString &uri);
+    // The answer carries the caller's `request`, so one to an earlier
+    // request can be told apart from one to a retry.
+    virtual void mount(const QString &uri, quint64 request);
     // Ejects the phone at `uri` when GIO can, otherwise unmounts it;
-    // `released` carries the error, if any.
-    virtual void release(const QString &uri);
+    // `released` carries the request and the error, if any.
+    virtual void release(const QString &uri, quint64 request);
 
 signals:
     void changed();
-    void mounted(const QString &uri, const QString &path, const QString &error);
-    void released(const QString &uri, const QString &error);
+    void mounted(quint64 request, const QString &uri, const QString &path, const QString &error);
+    void released(quint64 request, const QString &uri, const QString &error);
 
 protected:
     // A stand-in's (in tests), which watches nothing and reaches no GIO.
