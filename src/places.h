@@ -146,8 +146,8 @@ private:
     void watchPhones(Phones *phones);
     QVariantMap phoneRow(const QString &uri) const;
     void refreshPhones();
-    void phoneMounted(const QString &uri, const QString &path, const QString &error);
-    void phoneReleased(const QString &uri, const QString &error);
+    void phoneMounted(quint64 request, const QString &uri, const QString &path, const QString &error);
+    void phoneReleased(quint64 request, const QString &uri, const QString &error);
     void mountPhone(const QString &uri);
     void releasePhone(const QVariantMap &phone);
     void refreshPinned();
@@ -168,8 +168,15 @@ private:
     // GIO's phones and cameras, watched only for the real home; tests
     // hand in a stand-in.
     Phones *m_phoneMonitor = nullptr;
-    // Phones being released, by address, and the folder each was at.
-    QHash<QString, QString> m_releasingPhones;
+    // Phones being released, by address: the folder each was at, and the
+    // request its answer must carry to count.
+    struct ReleasingPhone {
+        QString root;
+        quint64 request = 0;
+    };
+    QHash<QString, ReleasingPhone> m_releasingPhones;
+    // The last phone request made; each gets the next number.
+    quint64 m_phoneRequests = 0;
     bool m_bookmarkImportFailureReported = false;
     // The names of home's folders left out of its section.
     QStringList m_hidden;
@@ -186,6 +193,9 @@ private:
     struct MountingEntry {
         QString identity;
         QString volumeKey;
+        // A phone's mount request (0 for a drive's), which its answer must
+        // carry to count.
+        quint64 request = 0;
     };
     QHash<QString, MountingEntry> m_mounting;
 };

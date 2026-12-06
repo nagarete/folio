@@ -105,10 +105,20 @@ public:
 
     QList<Device> phones;
     QStringList calls;
+    // Each call's request, for the test to answer it by.
+    QList<quint64> requests;
 
     QList<Device> devices() const override { return phones; }
-    void mount(const QString &uri) override { calls << "mount " + uri; }
-    void release(const QString &uri) override { calls << "release " + uri; }
+    void mount(const QString &uri, quint64 request) override
+    {
+        calls << "mount " + uri;
+        requests << request;
+    }
+    void release(const QString &uri, quint64 request) override
+    {
+        calls << "release " + uri;
+        requests << request;
+    }
 
     // A phone plugged in, unplugged or mounted, as the monitor would say.
     void set(const QList<Device> &now) {
@@ -1337,7 +1347,7 @@ private slots:
         // GVfs mounts it: the sidebar stops waiting and opens it.
         const QString root = "/run/user/1000/gvfs/mtp:host=Xiaomi_Xiaomi_17T_Pro_AICITSYHX4FQT4NJ";
         phones->phones = {xiaomi(root)};
-        emit phones->mounted(unmounted.uri, root, {});
+        emit phones->mounted(phones->requests.last(), unmounted.uri, root, {});
         QVERIFY(places.mounting().isEmpty());
         QVERIFY(mountingChanged.count() >= 2);
         QCOMPARE(failed.count(), 0);
@@ -1355,7 +1365,7 @@ private slots:
         phones->calls.clear();
         places.mount(unmounted.uri, unmounted.uri);
         QCOMPARE(phones->calls, QStringList{"mount " + unmounted.uri});
-        emit phones->mounted(unmounted.uri, {}, "Device locked");
+        emit phones->mounted(phones->requests.last(), unmounted.uri, {}, "Device locked");
         QVERIFY(places.mounting().isEmpty());
         QCOMPARE(failed.count(), 1);
         QCOMPARE(failed.at(0).at(0).toString(), QString("Couldn't mount Xiaomi 17T Pro: Device locked"));
@@ -1371,7 +1381,7 @@ private slots:
         QCOMPARE(done.count(), 3);
         QVERIFY(done.at(2).at(1).toString().isEmpty());
         QVERIFY(phoneRowsOf(places).isEmpty());
-        emit phones->mounted(unmounted.uri, {}, "The device was removed");
+        emit phones->mounted(phones->requests.last(), unmounted.uri, {}, "The device was removed");
         QCOMPARE(failed.count(), 1);
         QCOMPARE(done.count(), 3);
 
@@ -1403,7 +1413,7 @@ private slots:
         QCOMPARE(phones->calls.size(), 1);
 
         // Unmounted: it can be mounted and let go of again.
-        emit phones->released(phone.uri, {});
+        emit phones->released(phones->requests.last(), phone.uri, {});
         QVERIFY(places.m_releasingRoots.isEmpty());
         QVERIFY(places.m_releasingPhones.isEmpty());
         QCOMPARE(failed.count(), 0);
@@ -1411,20 +1421,20 @@ private slots:
         QCOMPARE(phones->calls.size(), 2);
 
         // Busy: said, and it can be tried again.
-        emit phones->released(phone.uri, "File system is busy");
+        emit phones->released(phones->requests.last(), phone.uri, "File system is busy");
         QCOMPARE(failed.count(), 1);
         QCOMPARE(failed.at(0).at(0).toString(), QString("Couldn't unmount Xiaomi 17T Pro: File system is busy"));
         QVERIFY(places.m_releasingRoots.isEmpty());
         places.eject(root, phone.uri);
         QCOMPARE(phones->calls.size(), 3);
-        emit phones->released(phone.uri, {});
+        emit phones->released(phones->requests.last(), phone.uri, {});
 
         // One GIO ejects says so.
         Phones::Device ejectable = phone;
         ejectable.canEject = true;
         phones->set({ejectable});
         places.eject(root, phone.uri);
-        emit phones->released(phone.uri, "Device busy");
+        emit phones->released(phones->requests.last(), phone.uri, "Device busy");
         QCOMPARE(failed.count(), 2);
         QCOMPARE(failed.at(1).at(0).toString(), QString("Couldn't eject Xiaomi 17T Pro: Device busy"));
 
@@ -1435,8 +1445,78 @@ private slots:
         phones->set({});
         QVERIFY(places.m_releasingRoots.isEmpty());
         QVERIFY(places.m_releasingPhones.isEmpty());
-        emit phones->released(phone.uri, "The device was removed");
+        emit phones->released(phones->requests.last(), phone.uri, "The device was removed");
         QCOMPARE(failed.count(), 2);
+
+        QVERIFY(fake->calls.isEmpty());
+    }
+
+    void answersToGivenUpPhoneRequestsAreIgnored()
+    {
+        QTemporaryDir home;
+        auto fake = fakeDisks({});
+        Places places(home.path());
+        QTRY_VERIFY(!places.m_mounts.isRunning());
+        auto *phones = new FakePhones(&places);
+        const Phones::Device unmounted = xiaomi();
+        const QString root = "/run/user/1000/gvfs/mtp:host=Xiaomi_Xiaomi_17T_Pro_AICITSYHX4FQT4NJ";
+        phones->phones = {unmounted};
+        places.watchPhones(phones);
+        QSignalSpy failed(&places, &Places::failed), done(&places, &Places::mounted);
+
+        // Mounting, unplugged, plugged back in, and clicked again: GIO's
+        // answer to the first click, success or failure, changes nothing.
+        for (const QString &firstError : {QString(), QString("The device was removed")}) {
+            phones->requests.clear();
+            done.clear();
+            places.mount(unmounted.uri, unmounted.uri);
+            phones->set({});
+            phones->set({unmounted});
+            places.mount(unmounted.uri, unmounted.uri);
+            QCOMPARE(phones->requests.size(), 2);
+            QVERIFY(phones->requests.at(0) != phones->requests.at(1));
+            QCOMPARE(done.count(), 1); // Given up on when it was unplugged.
+            emit phones->mounted(phones->requests.at(0), unmounted.uri, firstError.isEmpty() ? root : QString(),
+                                 firstError);
+            QVERIFY(places.mounting().contains(unmounted.uri));
+            QCOMPARE(done.count(), 1);
+            QCOMPARE(failed.count(), 0);
+
+            // The retry's own answer is the one that counts.
+            phones->phones = {xiaomi(root)};
+            emit phones->mounted(phones->requests.at(1), unmounted.uri, root, {});
+            QVERIFY(places.mounting().isEmpty());
+            QCOMPARE(done.count(), 2);
+            QCOMPARE(done.at(1).at(1).toString(), root);
+            QCOMPARE(failed.count(), 0);
+            phones->set({unmounted});
+        }
+
+        // The same for letting it go.
+        const Phones::Device mounted = xiaomi(root);
+        for (const QString &firstError : {QString(), QString("The device was removed")}) {
+            phones->requests.clear();
+            phones->set({mounted});
+            places.eject(root, mounted.uri);
+            phones->set({});
+            phones->set({mounted});
+            places.eject(root, mounted.uri);
+            QCOMPARE(phones->requests.size(), 2);
+            emit phones->released(phones->requests.at(0), mounted.uri, firstError);
+            QVERIFY(places.m_releasingPhones.contains(mounted.uri));
+            QVERIFY(places.m_releasingRoots.contains(root));
+            QCOMPARE(failed.count(), 0);
+            // Still letting go: another click starts nothing.
+            places.eject(root, mounted.uri);
+            QCOMPARE(phones->requests.size(), 2);
+
+            emit phones->released(phones->requests.at(1), mounted.uri, "File system is busy");
+            QVERIFY(places.m_releasingPhones.isEmpty());
+            QVERIFY(places.m_releasingRoots.isEmpty());
+            QCOMPARE(failed.count(), 1);
+            QCOMPARE(failed.at(0).at(0).toString(), QString("Couldn't unmount Xiaomi 17T Pro: File system is busy"));
+            failed.clear();
+        }
 
         QVERIFY(fake->calls.isEmpty());
     }

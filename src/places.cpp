@@ -862,7 +862,7 @@ void Places::refreshPhones() {
     const QStringList releasing = m_releasingPhones.keys();
     for (const QString &uri : releasing)
         if (!present(uri))
-            m_releasingRoots.remove(m_releasingPhones.take(uri));
+            m_releasingRoots.remove(m_releasingPhones.take(uri).root);
     showDevices();
     if (!gone.isEmpty())
         emit mountingChanged();
@@ -870,11 +870,14 @@ void Places::refreshPhones() {
         emit mounted(uri, {}, uri, {});
 }
 
-void Places::phoneMounted(const QString &uri, const QString &path, const QString &error) {
-    // Only an answer someone is waiting for: one for a phone unplugged
-    // meanwhile has already been given up on (refreshPhones).
-    if (!m_mounting.remove(uri))
+void Places::phoneMounted(quint64 request, const QString &uri, const QString &path, const QString &error) {
+    // Only the answer to the request still waited for: one to a request
+    // given up on (the phone was unplugged, refreshPhones) is ignored, even
+    // once the phone is back and a retry waits.
+    const auto pending = m_mounting.constFind(uri);
+    if (pending == m_mounting.cend() || pending->request != request)
         return;
+    m_mounting.erase(pending);
     const QString name = phoneRow(uri).value("name", uri.section('/', 2, 2)).toString();
     emit mountingChanged();
     refreshPhones();
@@ -883,12 +886,14 @@ void Places::phoneMounted(const QString &uri, const QString &path, const QString
     emit mounted(uri, path, uri, {});
 }
 
-void Places::phoneReleased(const QString &uri, const QString &error) {
-    // One unplugged meanwhile is let go of already, whatever GIO says.
-    if (!m_releasingPhones.contains(uri))
+void Places::phoneReleased(quint64 request, const QString &uri, const QString &error) {
+    // One unplugged meanwhile is let go of already, whatever GIO says, and
+    // so is the answer to it once a retry waits.
+    const auto pending = m_releasingPhones.constFind(uri);
+    if (pending == m_releasingPhones.cend() || pending->request != request)
         return;
     const QVariantMap phone = phoneRow(uri);
-    m_releasingRoots.remove(m_releasingPhones.take(uri));
+    m_releasingRoots.remove(m_releasingPhones.take(uri).root);
     refreshPhones();
     if (error.isEmpty())
         return;
@@ -912,9 +917,10 @@ void Places::mountPhone(const QString &uri) {
         refreshPhones();
         return;
     }
-    m_mounting.insert(uri, {uri, {}});
+    const quint64 request = ++m_phoneRequests;
+    m_mounting.insert(uri, {uri, {}, request});
     emit mountingChanged();
-    m_phoneMonitor->mount(uri);
+    m_phoneMonitor->mount(uri, request);
 }
 
 void Places::releasePhone(const QVariantMap &phone) {
@@ -925,8 +931,9 @@ void Places::releasePhone(const QVariantMap &phone) {
     // Folio leaves it first, so it isn't what keeps the phone busy.
     leave(path);
     m_releasingRoots.insert(path);
-    m_releasingPhones.insert(uri, path);
-    m_phoneMonitor->release(uri);
+    const quint64 request = ++m_phoneRequests;
+    m_releasingPhones.insert(uri, {path, request});
+    m_phoneMonitor->release(uri, request);
 }
 
 void Places::leave(const QString &root) {

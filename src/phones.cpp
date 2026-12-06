@@ -115,14 +115,15 @@ QString errorText(GError *error) {
 // It holds the mount operation too, for as long as GIO might ask it
 // something.
 struct Pending {
-    Pending(Phones *owner, QString address)
-        : phones(owner), uri(std::move(address)), operation(g_mount_operation_new()) {}
+    Pending(Phones *owner, QString address, quint64 id)
+        : phones(owner), uri(std::move(address)), request(id), operation(g_mount_operation_new()) {}
     ~Pending() { g_object_unref(operation); }
     Pending(const Pending &) = delete;
     Pending &operator=(const Pending &) = delete;
 
     QPointer<Phones> phones;
     QString uri;
+    quint64 request;
     GMountOperation *operation;
 };
 
@@ -148,14 +149,14 @@ struct PhonesCallbacks {
         if (!self)
             return;
         if (!ok && !already) {
-            emit self->mounted(pending->uri, {}, message);
+            emit self->mounted(pending->request, pending->uri, {}, message);
             return;
         }
         GMount *mount = g_volume_get_mount(G_VOLUME(source));
         const QString path = mount ? mountPath(mount) : QString();
         if (mount)
             g_object_unref(mount);
-        emit self->mounted(pending->uri, path,
+        emit self->mounted(pending->request, pending->uri, path,
                            path.isEmpty() ? QObject::tr("GVfs gave no local folder for the mount") : QString());
     }
 
@@ -170,7 +171,7 @@ struct PhonesCallbacks {
         if (error)
             g_error_free(error);
         if (Phones *self = pending->phones.data())
-            emit self->released(pending->uri, message);
+            emit self->released(pending->request, pending->uri, message);
     }
     static void ejected(GObject *source, GAsyncResult *result, gpointer data) {
         released(source, result, data, true);
@@ -261,7 +262,7 @@ QList<Phones::Device> Phones::devices() const {
     return devices;
 }
 
-void Phones::mount(const QString &uri) {
+void Phones::mount(const QString &uri, quint64 request) {
     GVolume *volume = findVolume(m_monitor, uri);
     if (!volume) {
         GMount *mount = findMount(m_monitor, uri);
@@ -269,24 +270,24 @@ void Phones::mount(const QString &uri) {
         if (mount)
             g_object_unref(mount);
         // Places prefixes the phone's name.
-        emit mounted(uri, path, path.isEmpty() ? tr("The drive was changed or removed.") : QString());
+        emit mounted(request, uri, path, path.isEmpty() ? tr("The drive was changed or removed.") : QString());
         return;
     }
     // GVfs asks nothing of a phone (the phone itself asks, on its screen, to
     // allow access), so the operation's default answers do.
-    auto *pending = new Pending(this, uri);
+    auto *pending = new Pending(this, uri, request);
     g_volume_mount(volume, G_MOUNT_MOUNT_NONE, pending->operation, nullptr, PhonesCallbacks::mounted, pending);
     g_object_unref(volume);
 }
 
-void Phones::release(const QString &uri) {
+void Phones::release(const QString &uri, quint64 request) {
     GMount *mount = findMount(m_monitor, uri);
     if (!mount) {
         // Unmounted already, which is what was wanted.
-        emit released(uri, {});
+        emit released(request, uri, {});
         return;
     }
-    auto *pending = new Pending(this, uri);
+    auto *pending = new Pending(this, uri, request);
     if (g_mount_can_eject(mount))
         g_mount_eject_with_operation(mount, G_MOUNT_UNMOUNT_NONE, pending->operation, nullptr,
                                      PhonesCallbacks::ejected, pending);
