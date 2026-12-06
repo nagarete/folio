@@ -1188,6 +1188,83 @@ private slots:
         QCOMPARE(drive.value("mounts").toStringList(), stick.mounts);
     }
 
+    void onlyPhonesAndCamerasComeFromGio()
+    {
+        // GIO's volume monitor lists the drives too; those come from UDisks.
+        QVERIFY(Phones::isPhone("mtp://Xiaomi_Xiaomi_17T_Pro_AICITSYHX4FQT4NJ/"));
+        QVERIFY(Phones::isPhone("gphoto2://Canon_Inc._Canon_Digital_Camera/"));
+        QVERIFY(!Phones::isPhone("file:///run/media/me/Photos"));
+        QVERIFY(!Phones::isPhone("smb://nas/share"));
+        QVERIFY(!Phones::isPhone("/org/freedesktop/UDisks2/block_devices/sdb1"));
+        QVERIFY(!Phones::isPhone(""));
+
+        QCOMPARE(Phones::glyph("mtp://Pixel/", {"phone"}), QString("phone"));
+        QCOMPARE(Phones::glyph("mtp://Player/", {"multimedia-player"}), QString("phone"));
+        QCOMPARE(Phones::glyph("gphoto2://Canon/", {"camera-photo"}), QString("camera"));
+        // A phone set to send photos only talks PTP, and still looks like one.
+        QCOMPARE(Phones::glyph("gphoto2://Pixel/", {"phone", "phone-symbolic"}), QString("phone"));
+    }
+
+    void phonesAreMountedThenReleasedLikeDrives()
+    {
+        Phones::Device unmounted;
+        unmounted.name = "Xiaomi 17T Pro";
+        unmounted.uri = "mtp://Xiaomi_Xiaomi_17T_Pro_AICITSYHX4FQT4NJ/";
+        unmounted.icons = {"phone"};
+        Phones::Device mounted;
+        mounted.uri = "gphoto2://Canon_Inc._Canon_Digital_Camera/";
+        mounted.path = "/run/user/1000/gvfs/gphoto2:host=Canon_Inc._Canon_Digital_Camera";
+        mounted.icons = {"camera-photo"};
+        mounted.canUnmount = true;
+        Phones::Device ejectable = mounted;
+        ejectable.canEject = true;
+
+        const QVariantList rows = Places::phoneRows({unmounted, mounted, ejectable});
+        QCOMPARE(rows.size(), 3);
+        const QVariantMap phone = rows.at(0).toMap();
+        QCOMPARE(phone.value("name").toString(), QString("Xiaomi 17T Pro"));
+        QCOMPARE(phone.value("icon").toString(), QString("phone"));
+        QVERIFY(phone.value("path").toString().isEmpty());
+        // Not mounted, the sidebar mounts it by its address, as a drive by its volume.
+        QCOMPARE(phone.value("volume").toString(), unmounted.uri);
+        QCOMPARE(phone.value("identity").toString(), unmounted.uri);
+        QCOMPARE(phone.value("release").toString(), QString());
+        QCOMPARE(phone.value("free").toLongLong(), -1);
+        QVERIFY(phone.value("phone").toBool());
+
+        const QVariantMap camera = rows.at(1).toMap();
+        // Nameless, it goes by GVfs's name for the device.
+        QCOMPARE(camera.value("name").toString(), QString("Canon_Inc._Canon_Digital_Camera"));
+        QCOMPARE(camera.value("icon").toString(), QString("camera"));
+        QCOMPARE(camera.value("path").toString(), mounted.path);
+        QVERIFY(!camera.contains("volume"));
+        QCOMPARE(camera.value("release").toString(), QString("unmount"));
+        QCOMPARE(rows.at(2).toMap().value("release").toString(), QString("eject"));
+
+        // Rows for phones never reach UDisks: an unmounted one isn't mounted
+        // through it, and a test's Places watches no phones, so it says so.
+        QTemporaryDir home;
+        auto fake = fakeDisks({});
+        Places places(home.path());
+        QTRY_VERIFY(!places.m_mounts.isRunning());
+        places.m_devices = rows;
+        QSignalSpy failed(&places, &Places::failed), done(&places, &Places::mounted);
+        places.mount(unmounted.uri, unmounted.uri);
+        QCOMPARE(failed.count(), 1);
+        QCOMPARE(done.count(), 1);
+        QCOMPARE(done.at(0).at(0).toString(), unmounted.uri);
+        QVERIFY(done.at(0).at(1).toString().isEmpty());
+        // A mounted one just opens.
+        places.m_devices = rows;
+        places.mount(mounted.uri, mounted.uri);
+        QCOMPARE(done.count(), 2);
+        QCOMPARE(done.at(1).at(1).toString(), mounted.path);
+        places.m_devices = rows;
+        places.eject(mounted.path, mounted.uri);
+        QVERIFY(fake->calls.isEmpty());
+        QVERIFY(places.m_releasingRoots.isEmpty());
+    }
+
     void placesFilterUDisksVolumesAndNamePartitions()
     {
         const QString at = "/org/freedesktop/UDisks2/block_devices/";

@@ -10,6 +10,8 @@
 #include <QTimer>
 #include <QVariantList>
 
+#include "phones.h"
+
 struct Disk;
 
 struct FolioBookmark {
@@ -111,6 +113,11 @@ public:
     // or empty when they can't be) and how much is free; unmounted filesystems
     // follow with an empty path, no release, and their UDisks "volume" to mount.
     static QVariantList physicalDrives(const QList<Mount> &mounts);
+    // Phones and cameras, after the drives. Each is known by its GVfs
+    // address ("identity"); one not mounted yet has that address as its
+    // "volume" to mount, like an unmounted drive, and one mounted opens at
+    // its GVfs folder and is released through GIO. "phone" marks them.
+    static QVariantList phoneRows(const QList<Phones::Device> &phones);
 
 signals:
     void changed();
@@ -133,6 +140,11 @@ private:
     // gone away) can take its time answering, or never answer.
     static QList<Mount> readMounts();
     void mountsRead();
+    // The drives and the phones together are the sidebar's devices.
+    void showDevices();
+    void refreshPhones();
+    void mountPhone(const QString &uri);
+    void releasePhone(const QVariantMap &phone);
     void refreshPinned();
     QString bookmarksPath() const;
     QString legacyBookmarksPath() const;
@@ -147,6 +159,12 @@ private:
     QString m_home;
     bool m_realHome;
     QVariantList m_places, m_pinned, m_views, m_devices;
+    QVariantList m_drives, m_phones;
+    // GIO's phones and cameras, watched only for the real home (not in
+    // tests).
+    Phones *m_phoneMonitor = nullptr;
+    // Phones being released, by address, and the folder each was at.
+    QHash<QString, QString> m_releasingPhones;
     bool m_bookmarkImportFailureReported = false;
     // The names of home's folders left out of its section.
     QStringList m_hidden;
