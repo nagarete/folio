@@ -92,11 +92,12 @@ void FileOps::deleteWhenDone() {
     connect(this, &FileOps::busyChanged, this, &FileOps::deleteIfDone, Qt::QueuedConnection);
     connect(this, &FileOps::jobFinished, this, &FileOps::deleteIfDone, Qt::QueuedConnection);
     connect(this, &FileOps::queuedChanged, this, &FileOps::deleteIfDone, Qt::QueuedConnection);
+    connect(this, &FileOps::modeSet, this, &FileOps::deleteIfDone, Qt::QueuedConnection);
     deleteIfDone();
 }
 
 void FileOps::deleteIfDone() {
-    if (!m_busy.isEmpty() || !m_sideWork.isEmpty())
+    if (!m_busy.isEmpty() || !m_sideWork.isEmpty() || m_modeWrites > 0)
         return;
     // There's no one left to answer a clash: what it asked about is let go
     // of, and what waits behind it goes ahead, to be looked at again here
@@ -1612,32 +1613,42 @@ FileOps::ModeChange FileOps::changeModeBit(const QString &path, int bit, bool on
     return change;
 }
 
-int FileOps::setModeBit(const QString &path, int bit, bool on) {
-    const int ticket = ++m_modeTicket;
-    // Said once the caller has the number, as any other answer is.
-    if (!idle()) {
-        QMetaObject::invokeMethod(this, [this, ticket, path] {
-            emit modeSet(ticket, path, tr("Wait for the files being copied to finish."), -1);
-        }, Qt::QueuedConnection);
-        return ticket;
-    }
+QThreadPool *FileOps::modeWrites() {
     // A thread of its own, one change at a time: each works on the mode the
     // one before left, and one stuck on a mount that stopped answering
     // holds up nothing else.
-    static QThreadPool *const modes = [] {
-        auto *pool = new QThreadPool;
-        pool->setMaxThreadCount(1);
-        return pool;
+    static QThreadPool *const pool = [] {
+        auto *made = new QThreadPool;
+        made->setMaxThreadCount(1);
+        return made;
     }();
+    return pool;
+}
+
+int FileOps::setModeBit(const QString &path, int bit, bool on) {
+    const int ticket = ++m_modeTicket;
+    // Turned down or not, it goes through the same line as the changes
+    // asked for before it, so every answer comes in the order asked: the
+    // last one in means none is still under way.
+    const QString refused = idle() ? QString() : tr("Wait for the files being copied to finish.");
+    ++m_modeWrites;
+    // Closing the last window doesn't quit Folio under the change, nor does
+    // a closed pane let go of it (deleteIfDone waits for m_modeWrites).
+    auto running = std::make_shared<QEventLoopLocker>();
     auto *watcher = new QFutureWatcher<ModeChange>(this);
-    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, ticket, path] {
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, ticket, path, running] {
         watcher->deleteLater();
+        --m_modeWrites;
         const ModeChange change = watcher->result();
         if (change.problem.isEmpty())
             emit modesChanged({path});
         emit modeSet(ticket, path, change.problem, change.mode);
     });
-    watcher->setFuture(QtConcurrent::run(modes, &FileOps::changeModeBit, path, bit, on));
+    watcher->setFuture(QtConcurrent::run(modeWrites(), [path, bit, on, refused] {
+        if (!refused.isEmpty())
+            return ModeChange{refused, -1};
+        return changeModeBit(path, bit, on);
+    }));
     return ticket;
 }
 

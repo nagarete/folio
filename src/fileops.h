@@ -15,6 +15,7 @@
 #include <optional>
 
 class QMimeData;
+class QThreadPool;
 
 // What can be done to files: the clipboard (copy, cut, paste, and yanking
 // paths as text), trash, rename, new folder, and opening with another app.
@@ -167,6 +168,9 @@ public:
         int mode = -1;
     };
     static ModeChange changeModeBit(const QString &path, int bit, bool on);
+    // The one thread setModeBit's changes are made on, in turn. For tests,
+    // to hold changes back as a slow drive would.
+    static QThreadPool *modeWrites();
 
     Q_INVOKABLE void trash(const QStringList &paths);
 
@@ -440,6 +444,8 @@ protected:
 private:
     // The number of the last change setModeBit was asked for.
     int m_modeTicket = 0;
+    // How many of setModeBit's changes haven't answered yet.
+    int m_modeWrites = 0;
     void startTransfer(const QStringList &paths, const QString &folder, Mode mode, bool releaseClipboard,
                        const QHash<QString, Choice> &choices = {}, bool duplicating = false);
     // Remembers a change for undo, forgetting what was undone before it.

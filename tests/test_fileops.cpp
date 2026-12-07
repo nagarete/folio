@@ -11,6 +11,7 @@
 #include <QMimeData>
 #include <QMimeDatabase>
 #include <QSemaphore>
+#include <QThreadPool>
 #include <QSignalSpy>
 #include <QThread>
 #include <QtConcurrent>
@@ -836,6 +837,60 @@ private slots:
         QCOMPARE(set.last().at(0).toInt(), ticket);
         QVERIFY(!set.last().at(2).toString().isEmpty());
         QCOMPARE(changed.count(), 3);
+    }
+
+    // A change held up on a slow drive keeps a closed pane's file work, and
+    // Folio, going until it's made; and one turned down meanwhile answers
+    // after it, not before, so the last answer in means all are.
+    void fileOpsModeChangesFinishInOrderBeforeLettingGo()
+    {
+        QTemporaryDir dir;
+        const QString file = dir.filePath("plan.md");
+        write(file, "plan");
+        QVERIFY(::chmod(QFile::encodeName(file).constData(), 0600) == 0);
+        const QByteArray pipe = QFile::encodeName(dir.filePath("pipe"));
+        QVERIFY(mkfifo(pipe.constData(), 0600) == 0);
+        QVERIFY(QDir(dir.path()).mkdir("into"));
+        const auto mode = [&] {
+            struct stat st;
+            return ::lstat(QFile::encodeName(file).constData(), &st) == 0 ? int(st.st_mode & 07777) : -1;
+        };
+
+        // The slow drive: nothing on the line moves until it's let go.
+        QSemaphore slow;
+        FileOps::modeWrites()->start([&slow] { slow.acquire(); });
+        bool letGo = false;
+        const auto release = qScopeGuard([&] {
+            if (!letGo)
+                slow.release();
+        });
+
+        QPointer<FileOps> ops = new FileOps;
+        QSignalSpy set(ops.data(), &FileOps::modeSet);
+        const int made = ops->setModeBit(file, 040, true);
+        // Busy with a copy that waits on the pipe, so the next is turned down.
+        QGuiApplication::clipboard()->setMimeData(FileOps::mimeDataFor({QString::fromLocal8Bit(pipe)}, false));
+        ops->paste(dir.filePath("into"));
+        QVERIFY(!ops->busy().isEmpty());
+        const int refused = ops->setModeBit(file, 004, true);
+        ops->cancel();
+        QTRY_VERIFY(ops->busy().isEmpty());
+
+        // Closed with the change still under way: it stays for it.
+        ops->deleteWhenDone();
+        QTest::qWait(50);
+        QVERIFY(ops);
+        QCOMPARE(set.count(), 0);
+
+        slow.release();
+        letGo = true;
+        QTRY_VERIFY(!ops);
+        QCOMPARE(set.count(), 2);
+        QCOMPARE(set.at(0).at(0).toInt(), made);
+        QCOMPARE(set.at(0).at(2).toString(), QString());
+        QCOMPARE(set.at(1).at(0).toInt(), refused);
+        QVERIFY(!set.at(1).at(2).toString().isEmpty());
+        QCOMPARE(mode(), 0640);
     }
 
     void fileOpsAllAppsListsLaunchableFileHandlers()
