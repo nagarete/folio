@@ -6,6 +6,7 @@
 #include <QStringList>
 #include <QTimer>
 #include <QVariantList>
+#include <functional>
 
 #include "foldermodel.h"
 #include "mounter.h"
@@ -31,6 +32,8 @@ class Backend : public QObject {
     Q_PROPERTY(QString message READ message NOTIFY messageChanged)
     Q_PROPERTY(QString notice READ notice NOTIFY noticeChanged)
     Q_PROPERTY(QString busy READ busy NOTIFY busyChanged)
+    // Whether that's waiting for another machine, which can be given up on.
+    Q_PROPERTY(bool connecting READ connecting NOTIFY busyChanged)
     Q_PROPERTY(bool previewing READ previewing NOTIFY previewingChanged)
     // What the details column shows beyond the listing, for the item last
     // given to describe(), once they've been read in the background: a
@@ -62,7 +65,7 @@ public:
     // read again when a star changes, or a drive or phone comes or goes.
     void rereadStarred();
     // Opening an archive extracts it beside itself, as this window's work.
-    void setFileOps(FileOps *fileOps) { m_fileOps = fileOps; }
+    void setFileOps(FileOps *fileOps);
 
     FolderModel *folder() { return &m_folder; }
     // The order each folder was last put in, kept in Folio's settings: a
@@ -92,6 +95,14 @@ public:
     QString notice() const { return m_notice; }
     // Mounting, or else the latest plugin action still running.
     QString busy() const { return m_busy.isEmpty() && !m_runs.isEmpty() ? m_runs.last().second : m_busy; }
+    bool connecting() const { return !m_busy.isEmpty(); }
+    Q_INVOKABLE void stopConnecting();
+    // The Network view's field: connects to a server's address. False when
+    // the text isn't one, which is said in the window.
+    Q_INVOKABLE bool connectTo(const QString &text);
+    // Asks the Windows host shown for its shares again, connecting to it
+    // first if that failed the last time.
+    Q_INVOKABLE void reloadHost();
     bool previewing() const { return m_preview.state() != QProcess::NotRunning; }
 
     Q_INVOKABLE void navigate(const QString &path, bool selectFirst = true);
@@ -216,6 +227,32 @@ private:
     // Mounts `url` through GVfs (a plugin's machine, or a server typed in
     // the path bar) and goes where it points once it's mounted.
     void mount(const QString &url, const QString &name, bool verified);
+    // What a path turned out to be, once its machine was asked.
+    struct Found {
+        enum Kind { Nothing, Folder, File } kind = Nothing;
+        QString path;
+        // Why a file that's there can't be opened (a link that leads nowhere).
+        QString problem;
+        // The app a file opens in.
+        QString app;
+    };
+    // Runs `look` off the window's thread, for `path` on another machine,
+    // called `name`, and hands what it found to `then`: unless it took too
+    // long, which is said, or the pane has gone elsewhere by then.
+    void lookAt(const QString &name, const QString &path, std::function<Found()> look, std::function<void(const Found &)> then);
+    void stopLooking();
+    // Opens a file that's known to be one, in its app, or in the one given,
+    // looked up already for a file on another machine.
+    void openFile(const QString &path, const QString &app = {});
+    // Shows what a connected Windows host shares.
+    void showHost(const QString &url);
+    // Opens a file on another machine in an app picked for it, or a terminal
+    // in a folder there, once the machine has said it's there.
+    void openWith(const QString &path, const QString &app);
+    void openTerminal(const QString &folder);
+    // The folder on another machine just gone to couldn't be read. One asked
+    // for by a file's path (on the command line, say) shows the file instead.
+    void showIfFile(const QString &path);
     // Goes to `folder` on a mount: a bare server's to the folder at home's
     // path on it when there is one, a file's to its folder, selected.
     void arrive(const QString &folder);
@@ -252,6 +289,21 @@ private:
     // What's being connected to, as the window names it, and whether it's
     // a bare server, which lands in the matching home folder.
     QString m_mountName;
+    // The address being connected to, remembered once it is, unless it's a
+    // plugin's, which lists its own.
+    QString m_mountUrl;
+    bool m_mountListed = false;
+    // The look at another machine that's waited for, while there's one.
+    quint64 m_look = 0;
+    bool m_looking = false;
+    QTimer m_lookLimit;
+    // A folder on another machine that's still being read after this long
+    // is said to be.
+    QTimer m_listLimit;
+    // Whether the folder gone to on another machine hasn't been read yet.
+    bool m_unread = false;
+    // The host whose shares were just read, to go to them.
+    QString m_freshHost;
     bool m_mountBare = false;
     // The plugin actions running, each with its busy text, oldest first.
     QList<std::pair<int, QString>> m_runs;

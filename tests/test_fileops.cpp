@@ -6,6 +6,7 @@
 #include <QWindow>
 
 #include <QClipboard>
+#include <QElapsedTimer>
 #include <QEventLoopLocker>
 #include <QLockFile>
 #include <QMimeData>
@@ -24,6 +25,7 @@
 #include "filemanager1.h"
 #include "instance.h"
 #include "launched.h"
+#include "mounter.h"
 #include "resident.h"
 
 // Runs the event loop as Folio's runs once its last window has closed: it
@@ -37,6 +39,35 @@ static int lastWindowClosed()
     failsafe.start(10000);
     return QCoreApplication::exec();
 }
+
+// Other machines stood in for by the folders in one of its own, each able to
+// stop answering, as one that went away does.
+class FakeServers {
+public:
+    FakeServers() { Mounter::testRoot = m_root.path(); }
+    ~FakeServers() {
+        answer();
+        Mounter::testRoot.clear();
+    }
+    // The folder a server is mounted at.
+    QString mount(const QString &name) {
+        QDir(m_root.path()).mkpath(name);
+        return m_root.filePath(name);
+    }
+    // Everything asked of it from now on waits for answer().
+    void hang(const QString &mount) {
+        QThreadPool *pool = Mounter::pool({mount});
+        for (int i = 0; i < pool->maxThreadCount(); ++i)
+            pool->start([this] { m_answer.acquire(); });
+        m_stuck += pool->maxThreadCount();
+    }
+    void answer() { m_answer.release(std::exchange(m_stuck, 0)); }
+
+private:
+    QTemporaryDir m_root;
+    QSemaphore m_answer;
+    int m_stuck = 0;
+};
 
 class FileOpsTests : public FolioTestBase {
     Q_OBJECT
@@ -6648,6 +6679,230 @@ private slots:
         QCOMPARE(otherFailed.count(), 1);
         QCOMPARE(otherFailed.last().first().toString(), QString("Try again once the work under way is done."));
         QVERIFY(QFile::exists(clashFrom.filePath("dup.txt")));
+        ops.dropClash();
+    }
+
+    void aServerThatHangsHoldsUpNoOther()
+    {
+        FakeServers servers;
+        const QString nas = servers.mount("nas"), studio = servers.mount("studio");
+        servers.hang(nas);
+        FileOps stuck, ops;
+        QSignalSpy done(&ops, &FileOps::done);
+        QCOMPARE(stuck.createFolder(nas, "Films"), QString());
+        QCOMPARE(ops.createFolder(studio, "Films"), QString());
+        QTRY_COMPARE(done.count(), 1);
+        QVERIFY(!stuck.busy().isEmpty());
+        // Nor its folders the reading of others.
+        FolderModel there, elsewhere;
+        there.setPath(nas);
+        elsewhere.setPath(studio);
+        QTRY_COMPARE(elsewhere.count(), 1);
+        QVERIFY(there.loading());
+        // Given up on before it was asked, it never is.
+        stuck.cancel();
+        servers.answer();
+        QTRY_VERIFY(!there.loading());
+        QVERIFY(Mounter::pool({nas})->waitForDone(5000));
+        QVERIFY(!QFile::exists(nas + "/Films"));
+    }
+
+    void undoAsksAServerInTheBackground()
+    {
+        FakeServers servers;
+        const QString nas = servers.mount("nas");
+        write(nas + "/a.txt", "a");
+        FileOps ops;
+        FileOps::forgetHistory();
+        QSignalSpy done(&ops, &FileOps::done), failed(&ops, &FileOps::failed);
+        QCOMPARE(ops.rename(nas + "/a.txt", "b.txt"), QString());
+        QTRY_COMPARE(done.count(), 1);
+        servers.hang(nas);
+        ops.undo();
+        QCOMPARE(ops.busy(), QString("Undoing…"));
+        // Called off, it can still be undone.
+        ops.cancel();
+        QVERIFY(ops.busy().isEmpty());
+        QCOMPARE(ops.undoName(), QString("Undo Rename"));
+        ops.undo();
+        servers.answer();
+        QTRY_VERIFY(QFile::exists(nas + "/a.txt"));
+        QTRY_VERIFY(ops.busy().isEmpty());
+        ops.redo();
+        QTRY_VERIFY(ops.busy().isEmpty());
+        QVERIFY(QFile::exists(nas + "/b.txt"));
+        // Changed since, it says so, and stays to be undone.
+        QVERIFY(QFile::rename(nas + "/b.txt", nas + "/c.txt"));
+        ops.undo();
+        QTRY_COMPARE(failed.count(), 1);
+        QCOMPARE(failed.first().first().toString(), QString("Can't undo that: b.txt isn't where it was left."));
+        QCOMPARE(ops.undoName(), QString("Undo Rename"));
+        FileOps::forgetHistory();
+    }
+
+    void undoOnASlowServerIsGivenUpOnOnlyWhenItStopsAnswering()
+    {
+        FakeServers servers;
+        const QString nas = servers.mount("nas");
+        QDir(nas).mkpath("from");
+        QDir(nas).mkpath("to");
+        QStringList paths;
+        for (int i = 0; i < 20; ++i) {
+            paths << nas + QString("/from/%1.txt").arg(i);
+            write(paths.last(), "a");
+        }
+        FileOps ops;
+        FileOps::forgetHistory();
+        QSignalSpy failed(&ops, &FileOps::failed);
+        ops.cut(paths);
+        ops.paste(nas + "/to");
+        QTRY_VERIFY(ops.busy().isEmpty());
+        QCOMPARE(QDir(nas + "/from").entryList(QDir::Files).size(), 0);
+
+        // Each step in good time, all of them well past the limit.
+        const auto reset = qScopeGuard([] {
+            FileOps::serverLimit = 15000;
+            FileOps::serverPause = 0;
+        });
+        FileOps::serverLimit = 1000;
+        FileOps::serverPause = 100;
+        QElapsedTimer took;
+        took.start();
+        ops.undo();
+        QTRY_COMPARE_WITH_TIMEOUT(QDir(nas + "/from").entryList(QDir::Files).size(), 20, 10000);
+        QTRY_VERIFY(ops.busy().isEmpty());
+        QVERIFY(took.elapsed() > 2 * FileOps::serverLimit - 100);
+        QCOMPARE(failed.count(), 0);
+
+        // One step that takes longer than that is given up on, and the
+        // steps after it are never asked about.
+        FileOps::serverPause = 2000;
+        took.start();
+        ops.redo();
+        QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 1, 10000);
+        QCOMPARE(failed.first().first().toString(), QString("The server isn't answering."));
+        QVERIFY(ops.busy().isEmpty());
+        QVERIFY(Mounter::pool({nas})->waitForDone(10000));
+        QVERIFY(took.elapsed() < 10000);
+        QCOMPARE(QDir(nas + "/from").entryList(QDir::Files).size(), 20);
+        // It can still be redone once the server answers again.
+        FileOps::serverPause = 0;
+        ops.redo();
+        QTRY_VERIFY(ops.busy().isEmpty());
+        QCOMPARE(QDir(nas + "/to").entryList(QDir::Files).size(), 20);
+        FileOps::forgetHistory();
+    }
+
+    void archivesOnAServerAreWorkedOnInTheBackground()
+    {
+        if (QStandardPaths::findExecutable("bsdtar").isEmpty())
+            QSKIP("Extracting needs bsdtar.");
+        FakeServers servers;
+        QTemporaryDir source;
+        const QString nas = servers.mount("nas");
+        write(source.filePath("a.txt"), "a");
+        write(source.filePath("b.txt"), "b");
+        pack(nas + "/notes.zip", source.path(), {"a.txt", "b.txt"});
+        QDir(nas).mkdir("notes");
+        FileOps ops;
+        QSignalSpy done(&ops, &FileOps::done), clash(&ops, &FileOps::clashChanged), failed(&ops, &FileOps::failed);
+
+        // Nothing is made there until the job runs.
+        QThreadPool *pool = QThreadPool::globalInstance();
+        const int threads = pool->maxThreadCount();
+        pool->setMaxThreadCount(1);
+        QSemaphore hold;
+        pool->start([&] { hold.acquire(); });
+        ops.extract({nas + "/notes.zip"});
+        QCOMPARE(ops.busy(), QString("Extracting notes.zip…"));
+        QCOMPARE(everything(nas), QStringList({"notes", "notes.zip"}));
+        hold.release();
+        QTRY_COMPARE(clash.count(), 1);
+        QCOMPARE(ops.clash().value("merge").toBool(), true);
+        // Dropped, the hidden folder goes, without the window waiting.
+        servers.hang(nas);
+        ops.dropClash();
+        QCOMPARE(everything(nas).size(), 3);
+        servers.answer();
+        QTRY_COMPARE(everything(nas), QStringList({"notes", "notes.zip"}));
+
+        // The archive gets a name that's free, found by the job.
+        pool->start([&] { hold.acquire(); });
+        ops.compress({nas + "/notes"});
+        QCOMPARE(ops.busy(), QString("Compressing into notes.zip…"));
+        hold.release();
+        QTRY_COMPARE(done.count(), 1);
+        pool->setMaxThreadCount(threads);
+        QCOMPARE(done.first().last().toString(), QString("notes (copy).zip"));
+        // What only looks like an archive by its name is refused.
+        QDir(nas).mkdir("folder.zip");
+        ops.extract({nas + "/folder.zip"});
+        QTRY_COMPARE(failed.count(), 1);
+        QVERIFY(failed.first().first().toString().startsWith("Couldn't extract folder.zip"));
+        QCOMPARE(everything(nas), QStringList({"folder.zip", "notes", "notes (copy).zip", "notes.zip"}));
+        FileOps::forgetHistory();
+    }
+
+    void openingOnAServerAsksItFirst()
+    {
+        FakeServers servers;
+        const QString nas = servers.mount("nas");
+        write(nas + "/report.txt", "x");
+        QVERIFY(QFile::link("gone.txt", nas + "/broken.txt"));
+        QTemporaryDir home;
+        Backend backend(home.path());
+        FileOps ops;
+        backend.setFileOps(&ops);
+        backend.navigate(home.path());
+        servers.hang(nas);
+        ops.openWith(nas + "/broken.txt", "folio-nonexistent-app-id.desktop");
+        QVERIFY(backend.connecting());
+        backend.stopConnecting();
+        ops.openTerminal(nas + "/Films");
+        QVERIFY(backend.connecting());
+        servers.answer();
+        QTRY_COMPARE(backend.message(), QString("%1 isn't a folder.").arg(nas + "/Films"));
+        ops.openWith(nas + "/broken.txt", "folio-nonexistent-app-id.desktop");
+        QTRY_COMPARE(backend.message(), QString("Can't open broken.txt: the link's target doesn't exist."));
+        ops.openWith(nas + "/report.txt", "folio-nonexistent-app-id.desktop");
+        QTRY_COMPARE(backend.message(), QString("No app is set up to open report.txt."));
+
+        // A path from the command line isn't looked at before the window's
+        // open; a file is then shown in its folder.
+        QString select;
+        QCOMPARE(Windows::startPath(nas + "/report.txt", &select), nas + "/report.txt");
+        QVERIFY(select.isEmpty());
+        backend.navigate(nas + "/report.txt");
+        QTRY_COMPARE(backend.path(), nas);
+        QTRY_COMPARE(backend.folder()->count(), 2);
+        QCOMPARE(backend.takeSelection(), QString("report.txt"));
+        backend.back();
+        QCOMPARE(backend.path(), home.path());
+        backend.navigate(nas + "/gone");
+        QTRY_VERIFY(!backend.connecting() && !backend.folder()->error().isEmpty());
+        QCOMPARE(backend.path(), nas + "/gone");
+    }
+
+    void clashesOnAServerSayWhetherTheyMerge()
+    {
+        FakeServers servers;
+        const QString nas = servers.mount("nas");
+        QTemporaryDir from;
+        QDir(from.path()).mkpath("Trip");
+        QDir(nas).mkpath("Trip");
+        write(from.filePath("a.txt"), "new");
+        write(nas + "/a.txt", "old");
+        FileOps ops;
+        ops.copy({from.filePath("Trip"), from.filePath("a.txt")});
+        ops.paste(nas);
+        QVERIFY(ops.clash().isEmpty());
+        QTRY_VERIFY(!ops.clash().isEmpty());
+        // Asked about without asking the server again.
+        QVERIFY(QDir(nas).rmdir("Trip"));
+        QCOMPARE(ops.clash().value("merge").toBool(), true);
+        ops.answerClash("skip", false);
+        QCOMPARE(ops.clash().value("name").toString(), QString("a.txt"));
+        QCOMPARE(ops.clash().value("merge").toBool(), false);
         ops.dropClash();
     }
 };

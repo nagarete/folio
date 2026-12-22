@@ -16,6 +16,7 @@
 #include "fileops.h"
 #include "foreignparent.h"
 #include "instance.h"
+#include "mounter.h"
 
 static void initQmlCache() {
     Q_INIT_RESOURCE(qmlcache_folio_core);
@@ -26,6 +27,10 @@ QString Windows::startPath(const QString &arg, QString *select) {
         return QDir::homePath();
     const QUrl url(arg);
     const QString path = url.isLocalFile() ? url.toLocalFile() : QFileInfo(arg).absoluteFilePath();
+    // What's on another machine is gone to as a folder, without asking: the
+    // window shows a file in its folder once the machine has said it's one.
+    if (const QString clean = QDir::cleanPath(path); Mounter::remote(clean))
+        return clean;
     const QFileInfo info(path);
     if (info.isDir())
         return info.absoluteFilePath();

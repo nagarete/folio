@@ -2,11 +2,13 @@
 #include "disks.h"
 #include "foldermodel.h"
 #include "launched.h"
+#include "mounter.h"
 #include "notifications.h"
 #include "previewer.h"
 
 #include <QClipboard>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QEventLoopLocker>
 #include <QFileInfo>
 #include <QFutureWatcher>
@@ -19,6 +21,7 @@
 #include <QStorageInfo>
 #include <QStandardPaths>
 #include <QTemporaryDir>
+#include <QThread>
 #include <QUrl>
 #include <QTimer>
 #include <QtConcurrent>
@@ -234,6 +237,10 @@ QString FileOps::freeName(const QString &folder, const QString &name) {
         if (!taken(dir.filePath(candidate)))
             return candidate;
     }
+}
+
+static bool anyRemote(const QStringList &paths) {
+    return std::any_of(paths.begin(), paths.end(), [](const QString &path) { return Mounter::remote(path); });
 }
 
 static bool isFolder(const QString &path) {
@@ -776,12 +783,19 @@ static bool alreadyIn(const QString &path, const QString &folder) {
 }
 
 QStringList FileOps::clashes(const QStringList &paths, const QString &folder) {
-    QStringList clash;
+    QStringList taken;
+    for (const Clash &clash : clashesIn(paths, folder))
+        taken << clash.path;
+    return taken;
+}
+
+QList<FileOps::Clash> FileOps::clashesIn(const QStringList &paths, const QString &folder) {
+    QList<Clash> clash;
     const QString target = QDir::cleanPath(folder);
     for (const QString &path : outermost(paths)) {
         const QFileInfo info(path);
-        if (clashing(path, QDir(target).filePath(info.fileName())))
-            clash << path;
+        if (const QString there = QDir(target).filePath(info.fileName()); clashing(path, there))
+            clash << Clash{path, folder, isFolder(path) && isFolder(there)};
     }
     return clash;
 }
@@ -903,7 +917,7 @@ void FileOps::paste(const QString &folder) {
     if (paths.isEmpty())
         return;
     // Only Delete puts things in the trash, with the note Restore needs.
-    if (!QFileInfo(folder).isDir() || inTrash(folder)) {
+    if ((!Mounter::remote(folder) && !QFileInfo(folder).isDir()) || inTrash(folder)) {
         emit failed(tr("Files can't be pasted here."));
         return;
     }
@@ -915,12 +929,17 @@ void FileOps::paste(const QString &folder) {
 bool FileOps::sameDrive(const QString &path, const QString &folder) {
     // QStorageInfo follows a link, but a link is on the drive of the folder
     // it's in, wherever it leads.
+    // Another machine's mount is told from the path: asking it while files
+    // are dragged would hold the window up until it answers.
+    if (Mounter::remote(path) || Mounter::remote(folder))
+        return Mounter::remote(path) && Mounter::remote(folder) && Mounter::mountOf(path) == Mounter::mountOf(folder);
     const QFileInfo item(path);
     return QStorageInfo(item.isSymLink() ? item.absolutePath() : path).device() == QStorageInfo(folder).device();
 }
 
 bool FileOps::canDrop(const QList<QUrl> &urls, const QString &folder) const {
-    if (!QFileInfo(folder).isDir() || inTrash(folder))
+    const bool remote = Mounter::remote(folder);
+    if ((!remote && !QFileInfo(folder).isDir()) || inTrash(folder))
         return false;
     const QString target = QDir::cleanPath(folder);
     bool any = false;
@@ -929,10 +948,13 @@ bool FileOps::canDrop(const QList<QUrl> &urls, const QString &folder) const {
             continue;
         const QString path = QDir::cleanPath(url.toLocalFile());
         // Not onto itself or inside itself.
-        if (path == target || inside(target, path))
+        // On another machine that's told from the paths, as asking would
+        // hold the window up; the copy itself looks properly.
+        const bool byName = remote || Mounter::remote(path);
+        if (path == target || (byName ? target.startsWith(path + '/') : inside(target, path)))
             return false;
         // Already there: nothing would happen.
-        if (!alreadyIn(path, target))
+        if (byName ? QFileInfo(path).absolutePath() != target : !alreadyIn(path, target))
             any = true;
     }
     return any;
@@ -1136,6 +1158,76 @@ bool FileOps::inBackground(const std::function<QString(const Job &)> &label, Wor
 }
 
 template <typename Work, typename Done>
+bool FileOps::askServer(const QString &label, const QStringList &asked, Work work, Done done,
+                        const QStringList &activePaths, Lane lane) {
+    if (!canStart(lane)) {
+        emit failed(tr("Try again once the work under way is done."));
+        return false;
+    }
+    claim(lane);
+    m_activePaths = cleanPaths(activePaths);
+    setBusy(label);
+    // Set once it's no longer waited for: what hasn't been asked by then,
+    // behind others the machine hasn't answered, never is.
+    const auto given = std::make_shared<std::atomic<bool>>(false);
+    // When it last answered, since `clock` started.
+    QElapsedTimer clock;
+    clock.start();
+    const auto answered = std::make_shared<std::atomic<qint64>>(0);
+    auto ask = [given, answered, clock, work = std::move(work)] {
+        if constexpr (std::is_invocable_v<Work, const std::function<bool()> &>)
+            return work([given, answered, clock] {
+                *answered = clock.elapsed();
+                return !*given;
+            });
+        else
+            return work();
+    };
+    using Answer = std::invoke_result_t<decltype(ask)>;
+    auto *watcher = new QFutureWatcher<Answer>(this);
+    auto *limit = new QTimer(watcher);
+    limit->setSingleShot(true);
+    // Whatever ends the wait first: an answer, Cancel or the limit.
+    const auto over = [this, watcher, limit, given, running = std::make_shared<QEventLoopLocker>()] {
+        *given = true;
+        limit->stop();
+        watcher->disconnect(this);
+        watcher->deleteLater();
+        m_activePaths.clear();
+        release();
+        setBusy({});
+        emit jobFinished();
+    };
+    m_letGo = [this, over] {
+        over();
+        wakeQueues();
+    };
+    connect(limit, &QTimer::timeout, this, [this, limit, answered, clock] {
+        if (const qint64 left = *answered + serverLimit - clock.elapsed(); left > 0) {
+            limit->start(int(left));
+            return;
+        }
+        std::exchange(m_letGo, {})();
+        emit failed(tr("The server isn't answering."));
+    });
+    connect(watcher, &QFutureWatcherBase::finished, this, [this, watcher, over, done = std::move(done)] {
+        // Taken out first: `over` lets go of this very handler.
+        const auto then = done;
+        const auto end = over;
+        const auto answer = watcher->result();
+        m_letGo = {};
+        end();
+        then(answer);
+        wakeQueues();
+    });
+    limit->start(serverLimit);
+    watcher->setFuture(QtConcurrent::run(Mounter::pool(asked), [given, ask = std::move(ask)] {
+        return *given ? Answer() : ask();
+    }));
+    return true;
+}
+
+template <typename Work, typename Done>
 bool FileOps::runBeside(const QStringList &paths, Work work, Done done) {
     if (!canStart(Lane::Files) || m_pending || overlapsActiveWork(paths)) {
         emit failed(tr("Try again once the work under way is done."));
@@ -1160,7 +1252,9 @@ bool FileOps::runBeside(const QStringList &paths, Work work, Done done) {
 }
 
 void FileOps::cancel() {
-    if (m_job)
+    if (m_letGo)
+        std::exchange(m_letGo, {})();
+    else if (m_job)
         m_job->cancelled = true;
 }
 
@@ -1184,18 +1278,25 @@ static QStringList transferPaths(const QStringList &paths, const QString &folder
 void FileOps::transferInBackground(const QStringList &paths, const QString &folder, Mode mode, bool releaseClipboard) {
     // Each name that's taken is asked about before anything moves; the
     // last answer starts it.
-    const QStringList clashing = clashes(paths, folder);
-    if (!clashing.isEmpty()) {
-        Pending pending{{}, {}, [=, this](const QHash<QString, Choice> &choices) {
+    const auto begin = [=, this](const QList<Clash> &clashing) {
+        if (clashing.isEmpty()) {
+            startTransfer(paths, folder, mode, releaseClipboard);
+            return;
+        }
+        m_pending = Pending{clashing, {}, [=, this](const QHash<QString, Choice> &choices) {
                             startTransfer(paths, folder, mode, releaseClipboard, choices);
                         }, transferPaths(paths, folder)};
-        for (const QString &path : clashing)
-            pending.clashing << std::pair{path, folder};
-        m_pending = std::move(pending);
         emit clashChanged();
+    };
+    // Another machine is asked in the background: it can take its time.
+    const bool remote = anyRemote(paths + QStringList{folder});
+    if (!remote) {
+        begin(clashesIn(paths, folder));
         return;
     }
-    startTransfer(paths, folder, mode, releaseClipboard);
+    askServer(tr("Looking at what's there…"), paths + QStringList{folder},
+              [paths, folder] { return clashesIn(paths, folder); }, begin,
+              transferPaths(paths, folder));
 }
 
 bool FileOps::canStartTransfer(const QStringList &paths, const QString &folder) const {
@@ -1280,12 +1381,11 @@ void FileOps::clearQueue() {
 QVariantMap FileOps::clash() const {
     if (!m_pending)
         return {};
-    const auto &[path, into] = m_pending->clashing.at(m_pending->choices.size());
-    const QString there = QDir(into).filePath(QFileInfo(path).fileName());
+    const auto &[path, into, merge] = m_pending->clashing.at(m_pending->choices.size());
     const QString folder = QFileInfo(into).fileName();
     return {{"name", QFileInfo(path).fileName()},
             {"folder", folder.isEmpty() ? into : folder},
-            {"merge", isFolder(path) && isFolder(there)},
+            {"merge", merge},
             {"others", m_pending->clashing.size() - m_pending->choices.size() - 1}};
 }
 
@@ -1295,7 +1395,7 @@ void FileOps::answerClash(const QString &choice, bool forAll) {
     Pending &pending = *m_pending;
     const Choice answer = choice == "replace" ? Replace : choice == "skip" ? Skip : KeepBoth;
     do
-        pending.choices.insert(pending.clashing.at(pending.choices.size()).first, answer);
+        pending.choices.insert(pending.clashing.at(pending.choices.size()).path, answer);
     while (forAll && pending.choices.size() < pending.clashing.size());
     if (pending.choices.size() < pending.clashing.size()) {
         emit clashChanged();
@@ -1397,8 +1497,11 @@ void FileOps::duplicate(const QString &path) {
 }
 
 QString FileOps::archiveName(const QStringList &paths, const QString &folder) {
-    const QString base = paths.size() == 1 ? QFileInfo(paths.first()).fileName() : tr("Archive");
-    return freeName(folder, base + ".zip");
+    return freeName(folder, archiveName(paths));
+}
+
+QString FileOps::archiveName(const QStringList &paths) {
+    return (paths.size() == 1 ? QFileInfo(paths.first()).fileName() : tr("Archive")) + ".zip";
 }
 
 // Runs bsdtar in a worker thread, feeding each complete output line to
@@ -1431,12 +1534,8 @@ static bool runBsdtar(const QStringList &args, FileOps::Job &job, OnLine onLine,
     return !job.cancelled && bsdtar.exitStatus() == QProcess::NormalExit && bsdtar.exitCode() == 0;
 }
 
-void FileOps::compress(const QStringList &selected) {
-    const QStringList paths = outermost(selected);
-    if (paths.isEmpty() || !idle())
-        return;
-    // Search results and Recents can span folders, so the archive goes in
-    // the deepest folder holding them all, with their paths from there.
+// The deepest folder holding all of `paths`.
+static QString folderHolding(const QStringList &paths) {
     const auto holds = [](const QString &folder, const QString &path) {
         const QString relative = QDir(folder).relativeFilePath(QFileInfo(path).absolutePath());
         return relative != ".." && !relative.startsWith("../");
@@ -1445,15 +1544,29 @@ void FileOps::compress(const QStringList &selected) {
     for (const QString &path : paths)
         while (!holds(folder, path))
             folder = QFileInfo(folder).absolutePath();
-    const QString archive = archiveName(paths, folder);
-    const int count = int(paths.size());
+    return folder;
+}
+
+void FileOps::compress(const QStringList &selected) {
+    if (selected.isEmpty() || !idle())
+        return;
+    // Another machine's files are only looked at in the job, so there the
+    // name shown is the one that's hoped for.
+    const bool remote = anyRemote(selected);
+    const QStringList chosen = remote ? selected : outermost(selected);
+    // Search results and Recents can span folders, so the archive goes in
+    // the deepest folder holding them all, with their paths from there.
+    const QString folder = folderHolding(chosen);
+    const QString archive = remote ? archiveName(chosen) : archiveName(chosen, folder);
+    const int count = int(chosen.size());
     inBackground(
         [archive, count](const Job &job) {
             return job.done > 0 && count > 1
                        ? tr("Compressing %L1 of %Ln items into %2…", "", count).arg(qMin(job.done.load(), count)).arg(archive)
                        : tr("Compressing into %1…").arg(archive);
         },
-        [paths, folder, archive](Job &job) {
+        [chosen, folder, archive](Job &job) {
+            const QStringList paths = outermost(chosen);
             Outcome result;
             // bsdtar writes into a hidden folder of its own beside the archive, so a
             // half-written archive stays out of sight, and another compression into
@@ -1534,7 +1647,7 @@ void FileOps::compress(const QStringList &selected) {
                 emit done(folder, result.made.first());
             }
         },
-        Lane::Files, paths);
+        Lane::Files, chosen);
 }
 
 // Only the owner may change a file's mode, so it's offered for one's own.
@@ -1544,7 +1657,10 @@ static bool ownFile(const QString &path, struct stat *st) {
 
 bool FileOps::canSetExecutable(const QStringList &paths) const {
     struct stat st;
-    return !paths.isEmpty() && std::all_of(paths.begin(), paths.end(), [&st](const QString &path) { return ownFile(path, &st); });
+    // Not on another machine, which the menu doesn't wait for.
+    return !paths.isEmpty() && std::all_of(paths.begin(), paths.end(), [&st](const QString &path) {
+        return !Mounter::remote(path) && ownFile(path, &st);
+    });
 }
 
 bool FileOps::executable(const QStringList &paths) const {
@@ -1686,7 +1802,7 @@ bool FileOps::canExtract(const QStringList &paths) const {
     // A folder is inode/directory, never an archive, whatever its name.
     for (const QString &path : paths) {
         const QFileInfo info(path);
-        if (!info.isFile() || !isExtractableName(path))
+        if ((!Mounter::remote(path) && !info.isFile()) || !isExtractableName(path))
             return false;
     }
     return !paths.isEmpty();
@@ -1715,6 +1831,11 @@ static QString unpack(const QString &archive, const QString &into, FileOps::Job 
     if (base == "." || base == "..")
         base = FileOps::tr("%1 contents").arg(name);
     const QString folder = QDir(into).filePath(base);
+    // On another machine only its name was known until now.
+    if (QFileInfo(archive).isDir()) {
+        *error = whyNot(name, {});
+        return {};
+    }
     QDir().mkdir(folder);
     // bsdtar refuses absolute paths, "..", and writing through a link, unless
     // told otherwise (-P), which it never is here. Owners and the setuid,
@@ -1759,6 +1880,62 @@ static QString unpack(const QString &archive, const QString &into, FileOps::Job 
     return items.size() == 1 ? QDir(folder).filePath(items.first()) : folder;
 }
 
+namespace {
+// The hidden folders archives are unpacked in, each beside its archive. They
+// are made and removed where they're worked on, off the UI thread, and go
+// with this when nothing else has removed them.
+class HiddenFolders {
+public:
+    HiddenFolders() = default;
+    ~HiddenFolders() { letGo(); }
+    Q_DISABLE_COPY(HiddenFolders)
+
+    // Makes one in `folder`; its path, or empty with `error` set.
+    QString add(const QString &folder, QString *error) {
+        auto made = std::make_unique<QTemporaryDir>(QDir(folder).filePath(".extracting-XXXXXX"));
+        if (!made->isValid()) {
+            *error = made->errorString();
+            return {};
+        }
+        m_folders->push_back(std::move(made));
+        return m_folders->back()->path();
+    }
+    void remove() { m_folders->clear(); }
+    // Removes them from the UI thread, which waits for no other machine.
+    void letGo() {
+        QStringList paths;
+        for (const auto &folder : *m_folders)
+            paths << folder->path();
+        if (!anyRemote(paths)) {
+            remove();
+            return;
+        }
+        // Closing the last window doesn't quit Folio under it, unless the
+        // machine takes too long.
+        auto running = std::make_shared<std::optional<QEventLoopLocker>>(std::in_place);
+        QTimer::singleShot(15000, qApp, [running] { running->reset(); });
+        Mounter::pool(paths)->start([folders = std::exchange(m_folders, std::make_shared<Folders>()), running] {
+            folders->clear();
+            QMetaObject::invokeMethod(qApp, [running] { running->reset(); });
+        });
+    }
+
+private:
+    using Folders = std::vector<std::unique_ptr<QTemporaryDir>>;
+    std::shared_ptr<Folders> m_folders = std::make_shared<Folders>();
+};
+
+// What unpacking gave: each item and the folder it goes in, the archives
+// they came from, the names taken, and every place they'd take.
+struct Unpacked {
+    QStringList failures;
+    QList<std::pair<QString, QString>> items;
+    QStringList from;
+    QList<FileOps::Clash> clashing;
+    QStringList places;
+};
+}
+
 void FileOps::extract(const QStringList &archives) {
     if (archives.isEmpty() || !idle())
         return;
@@ -1766,18 +1943,7 @@ void FileOps::extract(const QStringList &archives) {
     // what's half made stays out of sight and goes with that folder when
     // it's stopped or fails. Only what's finished is moved out, which on the
     // same drive is a rename.
-    QList<std::shared_ptr<QTemporaryDir>> hidden;
-    QStringList into;
-    for (const QString &archive : archives) {
-        const QFileInfo info(archive);
-        auto temporary = std::make_shared<QTemporaryDir>(info.absoluteDir().filePath(".extracting-XXXXXX"));
-        if (!temporary->isValid()) {
-            emit failed(tr("Couldn't extract %1: %2").arg(info.fileName(), temporary->errorString()));
-            return;
-        }
-        hidden << temporary;
-        into << temporary->path();
-    }
+    const auto hidden = std::make_shared<HiddenFolders>();
     const QString name = QFileInfo(archives.first()).fileName();
     const int count = archives.size();
     inBackground(
@@ -1787,63 +1953,67 @@ void FileOps::extract(const QStringList &archives) {
                                 tr("Extracting %Ln archives…", "", count));
             return job.done > 0 ? tr("Extracting %1: %Ln items…", "", job.done).arg(name) : tr("Extracting %1…").arg(name);
         },
-        [archives, into](Job &job) {
+        [archives, hidden](Job &job) {
             // Several archives count themselves; one counts what's in it.
-            Outcome result;
+            Unpacked result;
             const bool one = archives.size() == 1;
             job.total = one ? 0 : archives.size();
+            QStringList into;
+            for (const QString &archive : archives) {
+                QString error;
+                into << hidden->add(QFileInfo(archive).absolutePath(), &error);
+                if (!error.isEmpty()) {
+                    hidden->remove();
+                    result.failures << tr("Couldn't extract %1: %2").arg(QFileInfo(archive).fileName(), error);
+                    return result;
+                }
+            }
+            // What each archive gave goes in beside it, a name that's taken
+            // asked about first, as a paste's is: taken already, or by what
+            // an archive before it gives.
             for (qsizetype i = 0; i < archives.size() && !job.cancelled; ++i) {
                 QString error;
-                result.made << unpack(archives[i], into[i], job, one, &error);
+                const QString made = unpack(archives[i], into[i], job, one, &error);
                 if (!error.isEmpty())
                     result.failures << error;
                 if (!one)
                     ++job.done;
+                if (made.isEmpty())
+                    continue;
+                const QFileInfo archive(archives[i]);
+                const QString there = archive.absoluteDir().filePath(QFileInfo(made).fileName());
+                result.items << std::pair{made, archive.absolutePath()};
+                result.from << archive.fileName();
+                if (taken(there) || result.places.contains(there))
+                    result.clashing << Clash{made, archive.absolutePath(), isFolder(made) && isFolder(there)};
+                if (!result.places.contains(there))
+                    result.places << there;
             }
+            if (job.cancelled || result.items.isEmpty())
+                hidden->remove();
             return result;
         },
-        [this, archives, hidden, name, count](const Outcome &result, const Job &job) {
+        [this, hidden, name, count](const Unpacked &result, const Job &job) {
             if (job.cancelled) {
-                for (const auto &folder : hidden)
-                    folder->remove();
+                hidden->letGo();
                 emit notice(count == 1 ? tr("Stopped extracting %1; nothing was extracted.").arg(name)
                                        : tr("Stopped extracting; nothing was extracted."));
                 return;
             }
             if (!result.failures.isEmpty())
                 emit failed(result.failures.join(' '));
-            // What each archive gave goes in beside it, a name that's taken
-            // asked about first, as a paste's is: taken already, or by what
-            // an archive before it gives.
-            QList<std::pair<QString, QString>> items, clashing;
-            QStringList from;
-            QSet<QString> placed;
-            for (qsizetype i = 0; i < result.made.size(); ++i) {
-                if (result.made[i].isEmpty())
-                    continue;
-                const QFileInfo archive(archives[i]);
-                items << std::pair{result.made[i], archive.absolutePath()};
-                from << archive.fileName();
-                const QString there = archive.absoluteDir().filePath(QFileInfo(result.made[i]).fileName());
-                if (taken(there) || placed.contains(there))
-                    clashing << items.last();
-                placed.insert(there);
-            }
-            if (items.isEmpty()) {
-                for (const auto &folder : hidden)
-                    folder->remove();
+            if (result.items.isEmpty())
                 return;
-            }
             // Placed off the UI thread too, since merging into a folder
             // that's there goes through all of it, and it can be stopped.
             // The hidden folders go once what's in them is placed, with
             // whatever was skipped or stopped, or once the clash is dropped.
-            const auto place = [this, items, from, hidden, name, count](const QHash<QString, Choice> &choices) {
+            const auto place = [this, items = result.items, from = result.from, hidden, name, count](const QHash<QString, Choice> &choices) {
                 inBackground(
                     [name, count](const Job &) {
                         return count > 1 ? tr("Extracting %Ln archives…", "", count) : tr("Extracting %1…").arg(name);
                     },
-                    [items, choices](Job &job) {
+                    [items, choices, hidden](Job &job) {
                         Outcome result;
                         for (const auto &[item, into] : items) {
                             const QStringList names = transfer({item}, into, Move, &result.error, choices, &job, &result.steps);
@@ -1852,9 +2022,10 @@ void FileOps::extract(const QStringList &archives) {
                             if (!result.error.isEmpty() || job.cancelled)
                                 break;
                         }
+                        hidden->remove();
                         return result;
                     },
-                    [this, from, hidden, name, count](const Outcome &result, const Job &job) {
+                    [this, from, name, count](const Outcome &result, const Job &job) {
                         // The folders a merge emptied were the hidden ones'
                         // own, and went with them: there's nothing to make
                         // again. Moved out of its hidden folder, what was
@@ -1867,8 +2038,6 @@ void FileOps::extract(const QStringList &archives) {
                                 step.trash = true;
                                 step.other.clear();
                             }
-                        for (const auto &folder : hidden)
-                            folder->remove();
                         if (!steps.isEmpty())
                             remember({Extracting, from.first(), int(from.size()), steps});
                         if (!result.error.isEmpty())
@@ -1883,11 +2052,11 @@ void FileOps::extract(const QStringList &archives) {
                             emit done(result.made.first(), result.made.last());
                     });
             };
-            if (clashing.isEmpty()) {
+            if (result.clashing.isEmpty()) {
                 place({});
                 return;
             }
-            m_pending = Pending{clashing, {}, place, QStringList(placed.begin(), placed.end())};
+            m_pending = Pending{result.clashing, {}, place, result.places};
             emit clashChanged();
         },
         Lane::Files, archives);
@@ -2291,6 +2460,33 @@ QString FileOps::rename(const QString &path, const QString &name) {
     if (!canStart(Lane::Files))
         return tr("Try again once the work under way is done.");
     const QString destination = QDir(info.absolutePath()).filePath(clean);
+    // Another machine is waited for in the background, and what it refuses
+    // is said over the files.
+    if (Mounter::remote(path)) {
+        struct Renamed {
+            QString problem;
+            Step step;
+        };
+        askServer(tr("Renaming…"), {path},
+                  [path, destination, clean]() -> Renamed {
+                      if (taken(destination) && !sameItem(path, destination))
+                          return {tr("%1 already exists here.").arg(clean), {}};
+                      if (!QFile::rename(path, destination))
+                          return {tr("Couldn't rename %1.").arg(QFileInfo(path).fileName()), {}};
+                      return {{}, identified({false, destination, path})};
+                  },
+                  [this, path, destination, clean](const Renamed &result) {
+                      if (!result.problem.isEmpty()) {
+                          emit failed(result.problem);
+                          return;
+                      }
+                      remember({Renaming, QFileInfo(path).fileName(), 1, {result.step}});
+                      emit renamed(path, destination);
+                      tellMoved({{ItemMove::Whole, path, destination}});
+                      emit done(QFileInfo(path).absolutePath(), clean);
+                  });
+        return {};
+    }
     // Refuse an existing entry up front so fallback rename paths can't
     // overwrite a dangling symlink, while still allowing case-only renames
     // on case-insensitive drives (where both paths name the same item).
@@ -2310,6 +2506,9 @@ QString FileOps::suggestNewFolderName(const QString &folder) const {
     // Not "New Folder", the menu's command: many languages word a command
     // as a verb and a name as a noun.
     QString name = tr("Untitled Folder");
+    // Whether it's taken on another machine is found out by making it.
+    if (Mounter::remote(folder))
+        return name;
     for (int n = 2; taken(QDir(folder).filePath(name)); ++n)
         name = tr("Untitled Folder %1").arg(n);
     return name;
@@ -2323,9 +2522,32 @@ QString FileOps::createFolder(const QString &folder, const QString &name) {
         return tr("A name can't contain \"/\".");
     if (!canStart(Lane::Files))
         return tr("Try again once the work under way is done.");
+    const QString destination = QDir::cleanPath(QDir(folder).filePath(clean));
+    if (Mounter::remote(folder)) {
+        struct Made {
+            QString problem;
+            Step step;
+        };
+        askServer(tr("Making the folder…"), {folder},
+                  [folder, destination, clean]() -> Made {
+                      if (taken(destination))
+                          return {tr("%1 already exists here.").arg(clean), {}};
+                      if (!QDir(folder).mkdir(clean))
+                          return {tr("Couldn't create a folder here."), {}};
+                      return {{}, identified({true, destination, {}})};
+                  },
+                  [this, folder, clean](const Made &result) {
+                      if (!result.problem.isEmpty()) {
+                          emit failed(result.problem);
+                          return;
+                      }
+                      remember({MakingFolder, clean, 1, {result.step}});
+                      emit done(folder, clean);
+                  });
+        return {};
+    }
     if (!QFileInfo(folder).isDir() || inTrash(folder))
         return tr("Folders can't be made here.");
-    const QString destination = QDir::cleanPath(QDir(folder).filePath(clean));
     if (taken(destination))
         return tr("%1 already exists here.").arg(clean);
     if (!QDir(folder).mkdir(clean))
@@ -2428,8 +2650,10 @@ static QString didMessage(const FileOps::Change &change, bool undoing) {
 
 // Whether everything is where `steps` left it, so flipping them (the last
 // first) does what it says: each item where it was put, and nothing in the
-// place it goes back to. A sentence saying what's changed when not.
-static QString unchanged(const QList<FileOps::Step> &steps, bool undoing) {
+// place it goes back to. A sentence saying what's changed when not. `heard`
+// is called after each step, and stops it by returning false.
+static QString unchanged(const QList<FileOps::Step> &steps, bool undoing,
+                         const std::function<bool()> &heard = [] { return true; }) {
     // What the steps before have moved, which isn't on disk yet.
     QHash<QString, bool> after;
     const auto there = [&](const QString &path) {
@@ -2460,6 +2684,8 @@ static QString unchanged(const QList<FileOps::Step> &steps, bool undoing) {
             after[now] = false;
         if (!next.isEmpty())
             after[next] = true;
+        if (!heard())
+            break;
     }
     return {};
 }
@@ -2561,10 +2787,35 @@ void FileOps::step(bool undoing) {
     }
     if (!idle(Lane::History))
         return;
-    if (const QString problem = unchanged(from.last().steps, undoing); !problem.isEmpty()) {
-        emit failed(problem);
+    const QList<Step> steps = from.last().steps;
+    const auto checked = [this, undoing](const QString &problem) {
+        if (problem.isEmpty())
+            flipLast(undoing);
+        else
+            emit failed(problem);
+    };
+    QStringList places;
+    for (const Step &step : steps)
+        places << step.path << step.other;
+    if (!anyRemote(places)) {
+        checked(unchanged(steps, undoing));
         return;
     }
+    askServer(undoing ? tr("Undoing…") : tr("Redoing…"), places,
+              [steps, undoing](const std::function<bool()> &heard) {
+                  return unchanged(steps, undoing, [&heard] {
+                      if (const int pause = serverPause)
+                          QThread::msleep(pause);
+                      return heard();
+                  });
+              },
+              checked, {}, Lane::History);
+}
+
+void FileOps::flipLast(bool undoing) {
+    QList<Change> &from = undoing ? s_undo : s_redo;
+    if (from.isEmpty())
+        return;
     // Taken off while it runs, nothing else changing the history meanwhile.
     const Change change = from.takeLast();
     tellEveryone();
@@ -2663,6 +2914,14 @@ static QString mimeFor(const QString &path) {
     if (info.isSymLink() && !info.exists())
         return QStringLiteral("inode/symlink");
     return QMimeDatabase().mimeTypeForFile(info).name();
+}
+
+// The same for a menu or a click, which wait for no other machine: there it's
+// the type the listing knows, or the name's.
+static QString mimeFor(const QString &path, const QString &known) {
+    if (!known.isEmpty())
+        return known;
+    return Mounter::remote(path) ? QMimeDatabase().mimeTypeForFile(path, QMimeDatabase::MatchExtension).name() : mimeFor(path);
 }
 
 QString FileOps::omarchyEditor() {
@@ -2866,7 +3125,10 @@ QString FileOps::openInDefaultApp(const QString &path) {
         return problem;
     // xdg-open asks only for the file's exact type, so a type with no
     // default of its own (Ruby, C++, shell scripts) opened nothing at all.
-    const QString id = defaultAppFor(path);
+    return openInApp(path, defaultAppFor(path));
+}
+
+QString FileOps::openInApp(const QString &path, const QString &id) {
     const QString missing = tr("No app is set up to open %1.").arg(QFileInfo(path).fileName());
     if (id.isEmpty())
         return missing;
@@ -2874,7 +3136,7 @@ QString FileOps::openInDefaultApp(const QString &path) {
 }
 
 QVariantList FileOps::appsFor(const QString &path, const QString &knownMime) const {
-    const QString mime = knownMime.isEmpty() ? mimeFor(path) : knownMime;
+    const QString mime = mimeFor(path, knownMime);
     if (mime.isEmpty() || mime == "inode/symlink")
         return {};
     AppCache &cache = appCache();
@@ -2964,6 +3226,10 @@ QVariantList FileOps::allApps(const QString &path, const QString &knownMime) con
 }
 
 void FileOps::openWith(const QString &path, const QString &appId) {
+    if (Mounter::remote(path)) {
+        emit openWithAsked(path, appId);
+        return;
+    }
     if (const QString problem = linkProblem(path); !problem.isEmpty()) {
         emit failed(problem);
         return;
@@ -2972,13 +3238,13 @@ void FileOps::openWith(const QString &path, const QString &appId) {
         emit failed(problem);
 }
 
-void FileOps::setDefaultApp(const QString &path, const QString &appId) {
+void FileOps::setDefaultApp(const QString &path, const QString &appId, const QString &knownMime) {
     GDesktopAppInfo *app = g_desktop_app_info_new(appId.toUtf8().constData());
     if (!app)
         return;
     // Set for the file's exact type, so a Ruby file's choice doesn't change
     // what every plain-text file opens with.
-    const QString mime = mimeFor(path);
+    const QString mime = Mounter::remote(path) ? mimeFor(path, knownMime) : mimeFor(path);
     char *type = g_content_type_from_mime_type(mime.toUtf8().constData());
     GError *error = nullptr;
     if (!type || !g_app_info_set_as_default_for_type(G_APP_INFO(app), type, &error))
@@ -2994,9 +3260,19 @@ void FileOps::setDefaultApp(const QString &path, const QString &appId) {
 }
 
 void FileOps::openTerminal(const QString &folder) {
-    // xdg-terminal-exec starts the terminal Omarchy is set up with.
+    if (Mounter::remote(folder))
+        emit terminalAsked(folder);
+    else
+        startTerminal(folder);
+}
+
+void FileOps::startTerminal(const QString &folder) {
+    // xdg-terminal-exec starts the terminal Omarchy is set up with, and gets
+    // it to the folder. It isn't started in one on another machine: going
+    // there would hold up this thread if that stopped answering just now.
     qint64 pid = 0;
-    if (QProcess::startDetached("xdg-terminal-exec", {"--dir=" + folder}, folder, &pid))
+    if (QProcess::startDetached("xdg-terminal-exec", {"--dir=" + folder},
+                                Mounter::remote(folder) ? QDir::homePath() : folder, &pid))
         Launched::toScope(pid, "terminal");
     else
         emit failed(tr("Couldn't start a terminal: xdg-terminal-exec isn't installed."));
@@ -3077,7 +3353,7 @@ void FileOps::format(const QString &id, const QString &label, const QString &typ
 
 bool FileOps::canBurn(const QString &path) const {
     const QFileInfo info(path);
-    if (!info.isFile())
+    if (Mounter::remote(path) || !info.isFile())
         return false;
     // Older MIME databases don't make an .iso a kind of raw disk image, so
     // each is asked for by name. Extension-only matching keeps context menus

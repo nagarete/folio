@@ -7,6 +7,7 @@ Files (`folio`) is Omarchy's file manager. It's one quiet window that follows yo
 - **Three views**: Finder-style columns, a list that opens folders in place as a tree, and a grid with real previews. Ctrl+1/2/3 switches.
 - **Space previews** pictures, video, audio, PDFs, text and Markdown at full size, and the names inside archives, in their own window.
 - **The sidebar** starts with Home, Recents, Starred files and Trash with restore, then the folders you pin, your drives, phones and cameras, and the machines on your tailnet, which open over SFTP.
+- **Network** connects to a server by its address (`smb://nas/media`, `sftp://server`, FTP or NFS), and lists the ones connected now, those used before and the hosts in `~/.ssh/config`. A server that doesn't answer never holds up the window.
 - **Right-click** (or Alt+Enter) to open with another app, rename, see Properties (size, dates, owner, permissions), duplicate, compress, share by Dropbox link, Taildrop or LocalSend, and delete. Copy and paste work with other apps, and nothing is ever overwritten.
 - **Split** the window in two with Ctrl+Alt+N to move things between folders.
 - **Plugins** add sidebar sections, Share entries and views; Tailscale, Dropbox and LocalSend are plugins too. [docs/plugins.md](docs/plugins.md) shows how to write one.

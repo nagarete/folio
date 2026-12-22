@@ -9,7 +9,8 @@ import Folio 1.0
 // Properties, Trash. On empty space: Undo, Paste, New Folder, Copy Path,
 // Terminal, the folder's Properties, hidden files. In the trash: Restore,
 // Empty Trash and Delete…, without the entries that change files or
-// plugins' actions. On a plugin's item: Open, and nothing for files.
+// plugins' actions. On a plugin's item: Open, and nothing for files; on a
+// server in the Network view, Disconnect or Remove From the List too.
 // Entries show their keys, so the menu also teaches the shortcuts.
 FolioMenu {
     id: fileMenu
@@ -35,8 +36,10 @@ FolioMenu {
     signal propertiesRequested(var paths)
     // In the trash the menu is about getting things back, or letting go.
     readonly property bool trashView: fileOps.inTrash(folder)
-    // Plugins' views list items, which only open.
-    readonly property bool forFiles: !folder.startsWith("plugin:")
+    // Plugins' views and Network's list items, which only open.
+    readonly property bool forFiles: !folder.startsWith("plugin:") && !folder.startsWith("network:")
+    // The server clicked in the Network view, as Network lists it.
+    readonly property var server: forItem && folder === "network:" ? places.network.server(target.path) : ({})
 
     // Named for…, not on…: QML treats on… names as signal handlers, and an
     // onFolder beside the folder property never updated.
@@ -86,7 +89,9 @@ FolioMenu {
         paths = !forItem ? [] : forSelection ? backend.folder.selectedPaths() : [target.path]
         syncShift(ignoreInitialShift)
         // Not in the trash, where the menu is about getting things back.
-        actions = forItem && forFiles && !trashView ? plugins.actionsFor(paths) : []
+        const folders = !forSelection ? (forFolder ? paths : [])
+                      : paths.filter(path => backend.folder.get(backend.folder.indexOfPath(path)).isDir === true)
+        actions = forItem && forFiles && !trashView ? plugins.actionsFor(paths, folders) : []
         // Empty space among a plugin's items has nothing to offer.
         if (!forItem && !forFiles)
             return
@@ -137,6 +142,22 @@ FolioMenu {
               : app ? qsTr("Open With %1").arg(app) : qsTr("Open")
         keys: "⏎"
         onTriggered: backend.open(fileMenu.target.path)
+    }
+    FolioMenuItem {
+        shown: !!fileMenu.server.connected
+        text: qsTr("Disconnect")
+        onTriggered: { backend.dismissMessage(); places.network.disconnectFrom(fileMenu.server.path) }
+    }
+    FolioMenuItem {
+        shown: fileMenu.forItem && fileMenu.folder.startsWith("network:")
+        text: qsTr("Copy Address")
+        onTriggered: fileOps.yank([fileMenu.target.path])
+    }
+    FolioMenuItem {
+        shown: !!fileMenu.server.removable && !fileMenu.server.connected
+        text: qsTr("Remove From the List")
+        keys: "Del"
+        onTriggered: places.network.forget(fileMenu.server.path)
     }
     // Every app that says it can open this type, the default first.
     FolioMenu {

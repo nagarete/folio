@@ -10,6 +10,7 @@
 #include <QTimer>
 #include <QVariantList>
 
+#include "network.h"
 #include "phones.h"
 
 struct Disk;
@@ -29,6 +30,7 @@ class Places : public QObject {
     Q_PROPERTY(QVariantList places READ places CONSTANT)
     Q_PROPERTY(QVariantList pinned READ pinned NOTIFY changed)
     Q_PROPERTY(QVariantList devices READ devices NOTIFY changed)
+    Q_PROPERTY(Network *network READ network CONSTANT)
     Q_PROPERTY(QVariantMap mounting READ mounting NOTIFY mountingChanged)
 
 public:
@@ -41,6 +43,8 @@ public:
     QVariantList pinned() const { return m_pinned; }
     QVariantList devices() const { return m_devices; }
     QVariantMap mounting() const;
+    // The servers the Network view lists.
+    Network *network() const { return m_network; }
 
     Q_INVOKABLE void refresh();
     // While no window is open nothing is polled.
@@ -154,6 +158,7 @@ private:
 
     QString m_home;
     bool m_realHome;
+    Network *m_network = nullptr;
     QVariantList m_places, m_pinned, m_devices;
     QVariantList m_drives, m_phones;
     // GIO's phones and cameras, watched only for the real home; tests

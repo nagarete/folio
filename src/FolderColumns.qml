@@ -133,8 +133,10 @@ FocusScope {
     function syncTrail() {
         syncingTrail = true
         const want = []
+        // The servers are listed in their own view, not in a column.
         for (let i = 0; i + 1 < crumbs.length; ++i)
-            want.push({ path: crumbs[i].path, next: crumbs[i + 1].name })
+            if (!crumbs[i].path.startsWith("network:"))
+                want.push({ path: crumbs[i].path, next: crumbs[i + 1].name })
         let same = 0
         while (same < trail.count && same < want.length && trail.get(same).path === want[same].path)
             ++same
@@ -604,6 +606,7 @@ FocusScope {
                     visible: here.count === 0 && (!backend.folder.loading || searching) && backend.folder.error.length === 0
                     text: searching ? qsTr("Searching…")
                         : backend.folder.query || backend.folder.narrow ? qsTr("No matches")
+                        : backend.path === "network:" ? qsTr("No servers yet") : backend.path.startsWith("network:") ? places.network.shares[backend.path.slice(8)] ? qsTr("No shared folders") : ""
                         : plugins.views[backend.path] && plugins.views[backend.path].empty ? plugins.views[backend.path].empty : qsTr("Empty")
                 }
             }

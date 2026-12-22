@@ -790,7 +790,7 @@ bool Plugins::available(const Manifest &plugin, const QString &action) const {
     return !actions || actions->contains(action);
 }
 
-QVariantList Plugins::actionsFor(const QStringList &paths) const {
+QVariantList Plugins::actionsFor(const QStringList &paths, const QStringList &folders) const {
     if (paths.isEmpty())
         return {};
     // Types by name only: reading each file's start to tell would wait on
@@ -798,9 +798,9 @@ QVariantList Plugins::actionsFor(const QStringList &paths) const {
     QStringList mimes;
     QMimeDatabase database;
     for (const QString &path : paths)
-        mimes << (QFileInfo(path).isDir() ? QStringLiteral("inode/directory")
+        mimes << (folders.contains(path) || (!Mounter::remote(path) && QFileInfo(path).isDir()) ? QStringLiteral("inode/directory")
                                           : database.mimeTypeForFile(path, QMimeDatabase::MatchExtension).name());
-    const bool folders = mimes.contains("inode/directory");
+    const bool anyFolder = mimes.contains("inode/directory");
     auto applies = [&](const Action &action) {
         for (qsizetype i = 0; i < paths.size(); ++i)
             if (!fits(action.under, action.types, paths[i], mimes[i]))
@@ -810,7 +810,7 @@ QVariantList Plugins::actionsFor(const QStringList &paths) const {
     QVariantList plain, menus;
     for (const Manifest &m : m_manifests) {
         for (const Action &entry : m.actions) {
-            if (!available(m, entry.id) || (entry.single && paths.size() > 1) || (entry.files && folders)
+            if (!available(m, entry.id) || (entry.single && paths.size() > 1) || (entry.files && anyFolder)
                 || !applies(entry))
                 continue;
             QVariantMap shown{{"plugin", m.id}, {"id", entry.id}, {"label", text(m, entry.label)},

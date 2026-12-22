@@ -429,7 +429,7 @@ Rectangle {
                             text: modelData.name
                             checked: modelData.isDefault
                             onTriggered: {
-                                pane.folderPane.paneFileOps.setDefaultApp(pane.item.path, modelData.id)
+                                pane.folderPane.paneFileOps.setDefaultApp(pane.item.path, modelData.id, pane.type)
                                 opensWith.picked++
                             }
                         }

@@ -110,6 +110,13 @@ public:
         QList<Step> steps;
     };
 
+    // An item whose name is taken in the folder it's going `into`, and
+    // whether both are folders, which can be merged.
+    struct Clash {
+        QString path, into;
+        bool merge = false;
+    };
+
     // The clipboard holds files the way GNOME and KDE apps expect
     // (x-special/gnome-copied-files plus text/uri-list), and their paths as
     // plain text, so pasting into a terminal or editor gives the path.
@@ -215,8 +222,11 @@ public:
     Q_INVOKABLE QVariantList allApps(const QString &path = {}, const QString &knownMime = {}) const;
     Q_INVOKABLE void openWith(const QString &path, const QString &appId);
     // Makes the app what the file's type opens with from now on.
-    Q_INVOKABLE void setDefaultApp(const QString &path, const QString &appId);
+    // `knownMime` as for appsFor.
+    Q_INVOKABLE void setDefaultApp(const QString &path, const QString &appId, const QString &knownMime = {});
     Q_INVOKABLE void openTerminal(const QString &folder);
+    // The same, once a folder on another machine is known to be there.
+    void startTerminal(const QString &folder);
 
     // Drives, through udisks (see Disks). The disk a drive mounted at
     // `root` is on, for its menu and the format dialog: {id, title, label},
@@ -273,6 +283,10 @@ public:
     // Has every rename go as on a drive that can't rename without
     // replacing (some network ones), for tests.
     static inline bool drivesRefuseNoReplace = false;
+    // How long another machine may take to answer before it's given up on,
+    // and how long it takes over each step of an undo, in ms: for tests.
+    static inline int serverLimit = 15000;
+    static inline std::atomic<int> serverPause = 0;
     static QMimeData *mimeDataFor(const QStringList &paths, bool cut);
     // The paths on the clipboard and whether they were cut.
     static QStringList pathsFrom(const QMimeData *data, bool *cut);
@@ -291,6 +305,8 @@ public:
     // The archive name for compressing these into `folder`: "name.zip" for
     // one item, "Archive.zip" for several; never one that exists.
     static QString archiveName(const QStringList &paths, const QString &folder);
+    // The same before it's known what's there: "name.zip", or "Archive.zip".
+    static QString archiveName(const QStringList &paths);
     // The app a file opens with by default; GIO also looks at the type's
     // parents, so a Ruby file finds the plain-text app. Empty for none.
     static QString defaultAppFor(const QString &path);
@@ -312,6 +328,9 @@ public:
     static QString linkProblem(const QString &path);
     // Opens the file in that app; a sentence saying why not when it can't.
     static QString openInDefaultApp(const QString &path);
+    // The same, with the default app looked up already (defaultAppFor), and
+    // the file not read again; empty for none.
+    static QString openInApp(const QString &path, const QString &appId);
     // Whether the item at `path` is on the drive `folder` is on.
     static bool sameDrive(const QString &path, const QString &folder);
     // The home trash, where g_file_trash puts things: $XDG_DATA_HOME/Trash.
@@ -350,6 +369,7 @@ public:
     enum Choice { KeepBoth, Skip, Replace };
     // The paths whose names are taken in `folder`, which would clash.
     static QStringList clashes(const QStringList &paths, const QString &folder);
+    static QList<Clash> clashesIn(const QStringList &paths, const QString &folder);
     // Copies or moves each path into `folder`, a clash as `choices` says
     // (keeping both when it doesn't); returns the new names. With `steps`,
     // adds each change made, for undo.
@@ -377,6 +397,10 @@ signals:
     // A notification about this work was clicked: its window comes forward.
     void activateRequested();
     void clashChanged();
+    // A file on another machine is to be opened in an app, or a terminal in
+    // a folder there: the pane asks the machine first.
+    void openWithAsked(const QString &path, const QString &appId);
+    void terminalAsked(const QString &folder);
     void historyChanged();
     void queuedChanged();
     void dropHintChanged();
@@ -419,6 +443,14 @@ private:
     template <typename Work, typename Done>
     bool inBackground(const std::function<QString(const Job &)> &label, Work work, Done done, Lane lane = Lane::Files,
                       QStringList activePaths = {});
+    // The same, for a quick thing asked of another machine, which may never
+    // answer: cancelled, or after 15 seconds, it's no longer waited for and
+    // whatever it still says is ignored. `asked` are the paths it's about.
+    // Work that asks it many things takes a `heard` to call after each
+    // answer, which starts the 15 seconds again, and stops once that's false.
+    template <typename Work, typename Done>
+    bool askServer(const QString &label, const QStringList &asked, Work work, Done done,
+                   const QStringList &activePaths = {}, Lane lane = Lane::Files);
     // Runs a quick delete/trash off the UI thread alongside active file work
     // in this pane, as long as its paths don't overlap any active or pending work.
     template <typename Work, typename Done>
@@ -464,6 +496,8 @@ private:
     // Undoes or redoes the latest change, once it's checked that
     // everything is still where the change left it.
     void step(bool undoing);
+    // The rest of it, once that's checked.
+    void flipLast(bool undoing);
     // Says the work was stopped, and how far it got.
     void sayStopped(const Job &job);
 
@@ -488,6 +522,8 @@ private:
     // The clipboard's cut items, read once each time it changes.
     QSet<QString> m_cut;
     std::shared_ptr<Job> m_job;
+    // Stops waiting for another machine (see askServer), while it's asked.
+    std::function<void()> m_letGo;
     // The lane this pane's work under way is counted in.
     std::optional<Lane> m_lane;
     // Paths touched by this pane's running job or side deletes, so a delete
@@ -499,7 +535,7 @@ private:
     // whose name is taken, with the folder it's going into, and what
     // carries on once the last answer is in.
     struct Pending {
-        QList<std::pair<QString, QString>> clashing;
+        QList<Clash> clashing;
         QHash<QString, Choice> choices;
         std::function<void(const QHash<QString, Choice> &)> then;
         QStringList activePaths;

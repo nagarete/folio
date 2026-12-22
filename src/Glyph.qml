@@ -81,6 +81,10 @@ Item {
         case "drive": return box(3, 6, 18, 12, r) + "M7 14h2"
         case "phone": return box(6, 3, 12, 18, r) + "M11 18h2"
         case "camera": return box(3, 7, 18, 13, r) + "M8 7l1.5-3h5L16 7" + circle(12, 13.5, 3.5)
+        // A machine that serves files: two units, a light on each.
+        case "server": return box(3, 4, 18, 7, r) + box(3, 13, 18, 7, r) + "M7 7.5h2M7 16.5h2"
+        // Machines on one line.
+        case "network": return box(8, 3, 8, 6, r) + box(2, 15, 8, 6, r) + box(14, 15, 8, 6, r) + "M12 9v3M6 15v-3h12v3"
         case "eject": return "M12 5l7 8H5zM5 18h14"
         case "mount": return "M12 14l7-8H5zM5 18h14"
         case "peer": return box(4, 4, 16, 11, r) + "M9 20h6M12 15v5"

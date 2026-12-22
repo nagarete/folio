@@ -2,6 +2,7 @@
 #include "disks.h"
 #include "fileops.h"
 #include "foldermodel.h"
+#include "mounter.h"
 
 #include <QDir>
 #include <QEventLoopLocker>
@@ -17,6 +18,7 @@
 #include <QStorageInfo>
 #include <QtConcurrent>
 #include <algorithm>
+#include <functional>
 #include <memory>
 
 namespace {
@@ -46,15 +48,19 @@ FolioBookmark parseBookmarkLine(const QString &line) {
 
 // Reads Folio-owned bookmarks into sidebar pins. Remote addresses are
 // retained for plugins, but only local folders can be shown as pins today.
+// Whether one on another machine is there is `connected`'s to say: asking the
+// machine would hold the window up for as long as it doesn't answer.
 QVariantList parseBookmarks(const QList<FolioBookmark> &bookmarks, const QString &home,
-                            const QHash<QString, QString> &icons) {
+                            const QHash<QString, QString> &icons,
+                            const std::function<bool(const QString &)> &connected) {
     QVariantList pinned;
     QStringList seen;
     for (const FolioBookmark &entry : bookmarks) {
         if (entry.localPath.isEmpty())
             continue;
         // Home has a row of its own.
-        if (entry.localPath == home || seen.contains(entry.localPath) || !QFileInfo(entry.localPath).isDir())
+        if (entry.localPath == home || seen.contains(entry.localPath)
+            || !(Mounter::remote(entry.localPath) ? connected(entry.localPath) : QFileInfo(entry.localPath).isDir()))
             continue;
         seen << entry.localPath;
         const QString label = entry.label.trimmed();
@@ -129,15 +135,26 @@ Places::Places(const QString &home, QObject *parent)
     m_places = {QVariantMap{{"icon", "home"}, {"path", QDir::cleanPath(m_home)}},
                 QVariantMap{{"icon", "recent"}, {"path", FolderModel::recentPath()}},
                 QVariantMap{{"icon", "star"}, {"path", FolderModel::starredPath()}},
+                QVariantMap{{"icon", "network"}, {"path", FolderModel::networkPath()}},
                 QVariantMap{{"icon", "trash"}, {"path", QDir::cleanPath(FileOps::homeTrash() + "/files")}}};
     m_poll.setInterval(15000);
     connect(&m_poll, &QTimer::timeout, this, &Places::refresh);
+    m_network = new Network(configPath() + "/folio/servers.json", m_home + "/.ssh/config", this);
+    connect(m_network, &Network::failed, this, &Places::failed);
+    connect(m_network, &Network::leaving, this, &Places::leave);
     if (m_realHome) {
         m_poll.start();
         // Phones and cameras aren't polled: GIO says when one comes or goes.
         watchPhones(new Phones(this));
+        m_network->watch(new NetworkMounts(m_network));
     }
     refresh();
+    // A server's folders are pinned for as long as it's connected, and a
+    // folder on one is titled by its name.
+    connect(m_network, &Network::changed, this, [this] {
+        refreshPinned();
+        emit changed();
+    });
 }
 
 void Places::refresh() {
@@ -205,7 +222,8 @@ void Places::renamed(const QString &from, const QString &to) {
     // A pin (at the renamed folder or under it) keeps its label, and only its
     // path changes. Skip regular file renames so a file reusing a removed
     // folder's name never rewrites saved bookmarks under that old path.
-    if (!before.isEmpty() && !after.isEmpty() && before != after && QFileInfo(after).isDir()) {
+    if (!before.isEmpty() && !after.isEmpty() && before != after
+        && (Mounter::remote(after) || QFileInfo(after).isDir())) {
         const QString beforePrefix = before.endsWith('/') ? before : before + '/';
         const QString afterPrefix = after.endsWith('/') ? after : after + '/';
         bool readable = false;
@@ -341,7 +359,12 @@ void Places::refreshPinned() {
         }
         m_bookmarkImportFailureReported = false;
     }
-    m_pinned = parseBookmarks(bookmarks, QDir::cleanPath(m_home), folderIcons());
+    m_pinned = parseBookmarks(bookmarks, QDir::cleanPath(m_home), folderIcons(), [this](const QString &path) {
+        const QString mount = Mounter::mountOf(path);
+        return m_network->isMounted(mount) || std::any_of(m_phones.cbegin(), m_phones.cend(), [&](const QVariant &phone) {
+            return phone.toMap().value("path").toString() == mount;
+        });
+    });
 }
 
 bool Places::isPinned(const QString &path) const {
@@ -355,7 +378,8 @@ bool Places::isPinned(const QString &path) const {
 QString Places::pin(const QString &path) {
     const QString clean = QDir::cleanPath(path);
     const QFileInfo info(clean);
-    if (!info.isDir())
+    // What's pinned on another machine is a folder already listed there.
+    if (!Mounter::remote(clean) && !info.isDir())
         return tr("Only folders can be pinned.");
     if (clean == QDir::cleanPath(m_home))
         return tr("Home is already in the sidebar.");
@@ -399,7 +423,8 @@ bool Places::movePin(const QString &path, const QString &destination) {
     const QString fromPath = QDir::cleanPath(path);
     const QString toPath = QDir::cleanPath(destination);
     auto isPin = [&](const QString &candidate) {
-        return !candidate.isEmpty() && candidate != QDir::cleanPath(m_home) && QFileInfo(candidate).isDir();
+        return !candidate.isEmpty() && candidate != QDir::cleanPath(m_home)
+               && (Mounter::remote(candidate) || QFileInfo(candidate).isDir());
     };
     if (fromPath == toPath || !isPin(fromPath) || !isPin(toPath))
         return false;
@@ -740,7 +765,11 @@ QVariantMap Places::phoneRow(const QString &uri) const {
 void Places::refreshPhones() {
     if (!m_phoneMonitor)
         return;
+    const QVariantList phones = m_phones;
     m_phones = phoneRows(m_phoneMonitor->devices());
+    // A phone's folders are pinned for as long as it's mounted.
+    if (m_phones != phones && m_network)
+        refreshPinned();
     // A phone unplugged while it was being mounted or let go of: whatever
     // GIO answers later, the sidebar stops waiting for it now.
     QStringList gone;

@@ -1,8 +1,13 @@
 #include "mounter.h"
 
+#include <QCoreApplication>
+#include <QDeadlineTimer>
 #include <QDir>
+#include <QMutex>
 #include <QPointer>
+#include <QThreadPool>
 #include <QUrl>
+#include <memory>
 #include <unistd.h>
 
 // GIO's headers use `signals` as a struct member, which Qt defines as a
@@ -10,6 +15,14 @@
 #undef signals
 #include <gio/gio.h>
 #define signals Q_SIGNALS
+
+namespace {
+// Whose mount an answer from GIO is for.
+struct Pending {
+    QPointer<Mounter> mounter;
+    quint64 request;
+};
+}
 
 struct MounterCallbacks {
     // GMountOperation's own handlers run after these and answer
@@ -58,12 +71,12 @@ struct MounterCallbacks {
     }
 
     static void mounted(GObject *source, GAsyncResult *result, gpointer data) {
-        auto *guard = static_cast<QPointer<Mounter> *>(data);
-        Mounter *self = guard->data();
-        delete guard;
+        const std::unique_ptr<Pending> pending(static_cast<Pending *>(data));
+        Mounter *self = pending->mounter.data();
         GError *error = nullptr;
         const bool ok = g_file_mount_enclosing_volume_finish(G_FILE(source), result, &error);
-        if (self) {
+        // One given up on (cancelled, or too slow) has been reported already.
+        if (self && self->m_request == pending->request) {
             // Mounted earlier (by Folio or another app) is as good as now.
             const bool already = error && g_error_matches(error, G_IO_ERROR, G_IO_ERROR_ALREADY_MOUNTED);
             if (ok || already) {
@@ -74,8 +87,11 @@ struct MounterCallbacks {
                 // SFTP's folder can be worked out ahead of time.
                 if (local.startsWith(Mounter::root() + "/"))
                     Mounter::known()[self->m_url] = local;
+                const QString url = self->m_url;
                 self->finish();
-                if (local.isEmpty())
+                if (local.isEmpty() && Mounter::isHost(url))
+                    emit self->hostMounted(url);
+                else if (local.isEmpty())
                     emit self->failed(QObject::tr("GVfs gave no local folder for the mount"));
                 else
                     emit self->mounted(local);
@@ -91,18 +107,72 @@ struct MounterCallbacks {
     }
 };
 
-Mounter::Mounter(QObject *parent) : QObject(parent) {}
+Mounter::Mounter(QObject *parent) : QObject(parent) {
+    m_patience.setSingleShot(true);
+    m_patience.setInterval(30000);
+    connect(&m_patience, &QTimer::timeout, this, [this] {
+        abandon();
+        emit failed(tr("it didn't answer"));
+    });
+}
 
 Mounter::~Mounter() {
     // A prompt nobody will answer any more would keep GVfs waiting.
-    cancel();
-    if (m_operation)
-        g_signal_handlers_disconnect_by_data(m_operation, this);
-    finish();
+    abandon();
+}
+
+// By the mounts each asks, under poolsMutex(). Never deleted: see pool().
+static QHash<QString, QThreadPool *> &allPools() {
+    static auto *const pools = new QHash<QString, QThreadPool *>;
+    return *pools;
+}
+
+static QMutex &poolsMutex() {
+    static auto *const mutex = new QMutex;
+    return *mutex;
+}
+
+bool Mounter::isHost(const QString &url) {
+    const QUrl parsed(url);
+    return parsed.scheme() == "smb" && !parsed.host().isEmpty() && (parsed.path().isEmpty() || parsed.path() == "/");
 }
 
 QString Mounter::root() {
-    return QStringLiteral("/run/user/%1/gvfs").arg(getuid());
+    return testRoot.isEmpty() ? QStringLiteral("/run/user/%1/gvfs").arg(getuid()) : testRoot;
+}
+
+QString Mounter::mountOf(const QString &path) {
+    const QString under = root() + '/';
+    return path.startsWith(under) ? under + path.mid(under.size()).section('/', 0, 0) : path.section('/', 0, 5);
+}
+
+QThreadPool *Mounter::pool(const QStringList &paths) {
+    // What answers while Folio quits is waited for a moment, not cut off.
+    [[maybe_unused]] static const bool waited = [] {
+        qAddPostRoutine([] {
+            const QDeadlineTimer limit(500);
+            QMutexLocker locker(&poolsMutex());
+            const QList<QThreadPool *> pools = allPools().values();
+            locker.unlock();
+            for (QThreadPool *threads : pools)
+                threads->waitForDone(limit);
+        });
+        return true;
+    }();
+    // What's between two machines waits on either, so it's apart from what
+    // only asks one.
+    QStringList mounts;
+    for (const QString &path : paths)
+        if (const QString mount = mountOf(path); remote(path) && !mounts.contains(mount))
+            mounts << mount;
+    mounts.sort();
+    const QMutexLocker locker(&poolsMutex());
+    QThreadPool *&threads = allPools()[mounts.join('\n')];
+    if (!threads) {
+        threads = new QThreadPool;
+        threads->setMaxThreadCount(8);
+    }
+    return threads;
 }
 
 QHash<QString, QString> &Mounter::known() {
@@ -113,7 +183,7 @@ QHash<QString, QString> &Mounter::known() {
 QString Mounter::folderFor(const QString &url) {
     const QUrl parsed(url);
     if (parsed.scheme() != "sftp" || parsed.host().isEmpty())
-        return known().value(url).section('/', 0, 5);
+        return mountOf(known().value(url));
     // GVfs keeps a mount's parts sorted by key: host, port, user.
     return root() + "/sftp:host=" + parsed.host() + (parsed.port() < 0 ? QString() : ",port=" + QString::number(parsed.port()))
            + (parsed.userName().isEmpty() ? QString() : ",user=" + parsed.userName());
@@ -148,14 +218,16 @@ void Mounter::mount(const QString &uri, bool verified) {
     m_url = uri;
     GFile *file = g_file_new_for_uri(uri.toUtf8().constData());
     m_operation = g_mount_operation_new();
+    m_cancellable = g_cancellable_new();
     g_signal_connect(m_operation, "ask-question", G_CALLBACK(MounterCallbacks::question), this);
     g_signal_connect(m_operation, "ask-password", G_CALLBACK(MounterCallbacks::password), this);
     g_signal_connect(m_operation, "aborted", G_CALLBACK(MounterCallbacks::aborted), this);
     // Qt runs on GLib's main loop on Linux, so the reply arrives on the UI
     // thread like any other event. The window can close before GVfs answers,
     // and GIO calls back regardless, so the callback gets a guard, not `this`.
-    g_file_mount_enclosing_volume(file, G_MOUNT_MOUNT_NONE, m_operation, nullptr,
-                                  MounterCallbacks::mounted, new QPointer<Mounter>(this));
+    g_file_mount_enclosing_volume(file, G_MOUNT_MOUNT_NONE, m_operation, m_cancellable,
+                                  MounterCallbacks::mounted, new Pending{this, ++m_request});
+    m_patience.start();
     // The pending mount holds its own reference to the file.
     g_object_unref(file);
 }
@@ -198,14 +270,38 @@ void Mounter::choose(int choice) {
 }
 
 void Mounter::cancel() {
-    if (!m_operation || !m_asking)
+    if (!m_operation)
         return;
-    setAsking(false);
-    g_mount_operation_reply(m_operation, G_MOUNT_OPERATION_ABORTED);
+    if (m_asking) {
+        setAsking(false);
+        g_mount_operation_reply(m_operation, G_MOUNT_OPERATION_ABORTED);
+        return;
+    }
+    abandon();
+    emit failed({});
+}
+
+void Mounter::abandon() {
+    if (!m_operation)
+        return;
+    ++m_request;
+    const bool asked = m_asking;
+    if (asked)
+        setAsking(false);
+    g_signal_handlers_disconnect_by_data(m_operation, this);
+    if (asked)
+        g_mount_operation_reply(m_operation, G_MOUNT_OPERATION_ABORTED);
+    if (m_cancellable)
+        g_cancellable_cancel(m_cancellable);
+    finish();
 }
 
 void Mounter::setAsking(bool asking) {
     m_asking = asking;
+    if (asking)
+        m_patience.stop();
+    else if (m_operation)
+        m_patience.start();
     if (!asking) {
         m_prompt.clear();
         m_needsDomain = false;
@@ -224,4 +320,6 @@ void Mounter::finish() {
         g_object_unref(m_operation);
         m_operation = nullptr;
     }
+    g_clear_object(&m_cancellable);
+    m_patience.stop();
 }
