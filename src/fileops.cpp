@@ -8,6 +8,7 @@
 
 #include <QClipboard>
 #include <QDir>
+#include <QElapsedTimer>
 #include <QEventLoopLocker>
 #include <QFileInfo>
 #include <QFutureWatcher>
@@ -20,6 +21,7 @@
 #include <QStorageInfo>
 #include <QStandardPaths>
 #include <QTemporaryDir>
+#include <QThread>
 #include <QUrl>
 #include <QTimer>
 #include <QtConcurrent>
@@ -1165,12 +1167,26 @@ bool FileOps::askServer(const QString &label, const QStringList &asked, Work wor
     claim(lane);
     m_activePaths = cleanPaths(activePaths);
     setBusy(label);
-    auto *watcher = new QFutureWatcher<std::invoke_result_t<Work>>(this);
-    auto *limit = new QTimer(watcher);
-    limit->setSingleShot(true);
     // Set once it's no longer waited for: what hasn't been asked by then,
     // behind others the machine hasn't answered, never is.
     const auto given = std::make_shared<std::atomic<bool>>(false);
+    // When it last answered, since `clock` started.
+    QElapsedTimer clock;
+    clock.start();
+    const auto answered = std::make_shared<std::atomic<qint64>>(0);
+    auto ask = [given, answered, clock, work = std::move(work)] {
+        if constexpr (std::is_invocable_v<Work, const std::function<bool()> &>)
+            return work([given, answered, clock] {
+                *answered = clock.elapsed();
+                return !*given;
+            });
+        else
+            return work();
+    };
+    using Answer = std::invoke_result_t<decltype(ask)>;
+    auto *watcher = new QFutureWatcher<Answer>(this);
+    auto *limit = new QTimer(watcher);
+    limit->setSingleShot(true);
     // Whatever ends the wait first: an answer, Cancel or the limit.
     const auto over = [this, watcher, limit, given, running = std::make_shared<QEventLoopLocker>()] {
         *given = true;
@@ -1186,7 +1202,11 @@ bool FileOps::askServer(const QString &label, const QStringList &asked, Work wor
         over();
         wakeQueues();
     };
-    connect(limit, &QTimer::timeout, this, [this] {
+    connect(limit, &QTimer::timeout, this, [this, limit, answered, clock] {
+        if (const qint64 left = *answered + serverLimit - clock.elapsed(); left > 0) {
+            limit->start(int(left));
+            return;
+        }
         std::exchange(m_letGo, {})();
         emit failed(tr("The server isn't answering."));
     });
@@ -1200,9 +1220,9 @@ bool FileOps::askServer(const QString &label, const QStringList &asked, Work wor
         then(answer);
         wakeQueues();
     });
-    limit->start(15000);
-    watcher->setFuture(QtConcurrent::run(Mounter::pool(asked), [given, work = std::move(work)] {
-        return *given ? std::invoke_result_t<Work>() : work();
+    limit->start(serverLimit);
+    watcher->setFuture(QtConcurrent::run(Mounter::pool(asked), [given, ask = std::move(ask)] {
+        return *given ? Answer() : ask();
     }));
     return true;
 }
@@ -2630,8 +2650,10 @@ static QString didMessage(const FileOps::Change &change, bool undoing) {
 
 // Whether everything is where `steps` left it, so flipping them (the last
 // first) does what it says: each item where it was put, and nothing in the
-// place it goes back to. A sentence saying what's changed when not.
-static QString unchanged(const QList<FileOps::Step> &steps, bool undoing) {
+// place it goes back to. A sentence saying what's changed when not. `heard`
+// is called after each step, and stops it by returning false.
+static QString unchanged(const QList<FileOps::Step> &steps, bool undoing,
+                         const std::function<bool()> &heard = [] { return true; }) {
     // What the steps before have moved, which isn't on disk yet.
     QHash<QString, bool> after;
     const auto there = [&](const QString &path) {
@@ -2662,6 +2684,8 @@ static QString unchanged(const QList<FileOps::Step> &steps, bool undoing) {
             after[now] = false;
         if (!next.isEmpty())
             after[next] = true;
+        if (!heard())
+            break;
     }
     return {};
 }
@@ -2777,7 +2801,14 @@ void FileOps::step(bool undoing) {
         checked(unchanged(steps, undoing));
         return;
     }
-    askServer(undoing ? tr("Undoing…") : tr("Redoing…"), places, [steps, undoing] { return unchanged(steps, undoing); },
+    askServer(undoing ? tr("Undoing…") : tr("Redoing…"), places,
+              [steps, undoing](const std::function<bool()> &heard) {
+                  return unchanged(steps, undoing, [&heard] {
+                      if (const int pause = serverPause)
+                          QThread::msleep(pause);
+                      return heard();
+                  });
+              },
               checked, {}, Lane::History);
 }
 
@@ -3236,9 +3267,12 @@ void FileOps::openTerminal(const QString &folder) {
 }
 
 void FileOps::startTerminal(const QString &folder) {
-    // xdg-terminal-exec starts the terminal Omarchy is set up with.
+    // xdg-terminal-exec starts the terminal Omarchy is set up with, and gets
+    // it to the folder. It isn't started in one on another machine: going
+    // there would hold up this thread if that stopped answering just now.
     qint64 pid = 0;
-    if (QProcess::startDetached("xdg-terminal-exec", {"--dir=" + folder}, folder, &pid))
+    if (QProcess::startDetached("xdg-terminal-exec", {"--dir=" + folder},
+                                Mounter::remote(folder) ? QDir::homePath() : folder, &pid))
         Launched::toScope(pid, "terminal");
     else
         emit failed(tr("Couldn't start a terminal: xdg-terminal-exec isn't installed."));

@@ -283,6 +283,10 @@ public:
     // Has every rename go as on a drive that can't rename without
     // replacing (some network ones), for tests.
     static inline bool drivesRefuseNoReplace = false;
+    // How long another machine may take to answer before it's given up on,
+    // and how long it takes over each step of an undo, in ms: for tests.
+    static inline int serverLimit = 15000;
+    static inline std::atomic<int> serverPause = 0;
     static QMimeData *mimeDataFor(const QStringList &paths, bool cut);
     // The paths on the clipboard and whether they were cut.
     static QStringList pathsFrom(const QMimeData *data, bool *cut);
@@ -442,6 +446,8 @@ private:
     // The same, for a quick thing asked of another machine, which may never
     // answer: cancelled, or after 15 seconds, it's no longer waited for and
     // whatever it still says is ignored. `asked` are the paths it's about.
+    // Work that asks it many things takes a `heard` to call after each
+    // answer, which starts the 15 seconds again, and stops once that's false.
     template <typename Work, typename Done>
     bool askServer(const QString &label, const QStringList &asked, Work work, Done done,
                    const QStringList &activePaths = {}, Lane lane = Lane::Files);

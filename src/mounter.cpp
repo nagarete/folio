@@ -3,6 +3,7 @@
 #include <QCoreApplication>
 #include <QDeadlineTimer>
 #include <QDir>
+#include <QMutex>
 #include <QPointer>
 #include <QThreadPool>
 #include <QUrl>
@@ -120,10 +121,15 @@ Mounter::~Mounter() {
     abandon();
 }
 
-// By the mounts each asks. Never deleted: see pool().
+// By the mounts each asks, under poolsMutex(). Never deleted: see pool().
 static QHash<QString, QThreadPool *> &allPools() {
     static auto *const pools = new QHash<QString, QThreadPool *>;
     return *pools;
+}
+
+static QMutex &poolsMutex() {
+    static auto *const mutex = new QMutex;
+    return *mutex;
 }
 
 bool Mounter::isHost(const QString &url) {
@@ -145,7 +151,10 @@ QThreadPool *Mounter::pool(const QStringList &paths) {
     [[maybe_unused]] static const bool waited = [] {
         qAddPostRoutine([] {
             const QDeadlineTimer limit(500);
-            for (QThreadPool *threads : std::as_const(allPools()))
+            QMutexLocker locker(&poolsMutex());
+            const QList<QThreadPool *> pools = allPools().values();
+            locker.unlock();
+            for (QThreadPool *threads : pools)
                 threads->waitForDone(limit);
         });
         return true;
@@ -157,6 +166,7 @@ QThreadPool *Mounter::pool(const QStringList &paths) {
         if (const QString mount = mountOf(path); remote(path) && !mounts.contains(mount))
             mounts << mount;
     mounts.sort();
+    const QMutexLocker locker(&poolsMutex());
     QThreadPool *&threads = allPools()[mounts.join('\n')];
     if (!threads) {
         threads = new QThreadPool;

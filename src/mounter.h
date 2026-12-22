@@ -63,7 +63,6 @@ public:
     // Threads for asking the machines `paths` are on: a few for each machine,
     // so one that went away, with every thread of its own stuck on it, holds
     // up no other. Never torn down, so they don't hold up quitting either.
-    // For the window's thread.
     static QThreadPool *pool(const QStringList &paths);
     // The mount's own folder, for a path anywhere in it.
     static QString mountOf(const QString &path);

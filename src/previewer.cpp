@@ -297,7 +297,7 @@ void Previewer::relist() {
             emit listed();
         }
     });
-    watcher->setFuture(QtConcurrent::run(&FolderModel::listingPool(), [folder, showHidden, sort, foldersFirst, locale, latest, generation] {
+    watcher->setFuture(QtConcurrent::run(&FolderModel::listingPool(folder), [folder, showHidden, sort, foldersFirst, locale, latest, generation] {
         return FolderModel::list(folder, showHidden, sort, nullptr, [&] { return *latest != generation; }, locale, foldersFirst);
     }));
 }

@@ -6,6 +6,7 @@
 #include <QWindow>
 
 #include <QClipboard>
+#include <QElapsedTimer>
 #include <QEventLoopLocker>
 #include <QLockFile>
 #include <QMimeData>
@@ -6736,6 +6737,59 @@ private slots:
         QTRY_COMPARE(failed.count(), 1);
         QCOMPARE(failed.first().first().toString(), QString("Can't undo that: b.txt isn't where it was left."));
         QCOMPARE(ops.undoName(), QString("Undo Rename"));
+        FileOps::forgetHistory();
+    }
+
+    void undoOnASlowServerIsGivenUpOnOnlyWhenItStopsAnswering()
+    {
+        FakeServers servers;
+        const QString nas = servers.mount("nas");
+        QDir(nas).mkpath("from");
+        QDir(nas).mkpath("to");
+        QStringList paths;
+        for (int i = 0; i < 20; ++i) {
+            paths << nas + QString("/from/%1.txt").arg(i);
+            write(paths.last(), "a");
+        }
+        FileOps ops;
+        FileOps::forgetHistory();
+        QSignalSpy failed(&ops, &FileOps::failed);
+        ops.cut(paths);
+        ops.paste(nas + "/to");
+        QTRY_VERIFY(ops.busy().isEmpty());
+        QCOMPARE(QDir(nas + "/from").entryList(QDir::Files).size(), 0);
+
+        // Each step in good time, all of them well past the limit.
+        const auto reset = qScopeGuard([] {
+            FileOps::serverLimit = 15000;
+            FileOps::serverPause = 0;
+        });
+        FileOps::serverLimit = 1000;
+        FileOps::serverPause = 100;
+        QElapsedTimer took;
+        took.start();
+        ops.undo();
+        QTRY_COMPARE_WITH_TIMEOUT(QDir(nas + "/from").entryList(QDir::Files).size(), 20, 10000);
+        QTRY_VERIFY(ops.busy().isEmpty());
+        QVERIFY(took.elapsed() > 2 * FileOps::serverLimit - 100);
+        QCOMPARE(failed.count(), 0);
+
+        // One step that takes longer than that is given up on, and the
+        // steps after it are never asked about.
+        FileOps::serverPause = 2000;
+        took.start();
+        ops.redo();
+        QTRY_COMPARE_WITH_TIMEOUT(failed.count(), 1, 10000);
+        QCOMPARE(failed.first().first().toString(), QString("The server isn't answering."));
+        QVERIFY(ops.busy().isEmpty());
+        QVERIFY(Mounter::pool({nas})->waitForDone(10000));
+        QVERIFY(took.elapsed() < 10000);
+        QCOMPARE(QDir(nas + "/from").entryList(QDir::Files).size(), 20);
+        // It can still be redone once the server answers again.
+        FileOps::serverPause = 0;
+        ops.redo();
+        QTRY_VERIFY(ops.busy().isEmpty());
+        QCOMPARE(QDir(nas + "/to").entryList(QDir::Files).size(), 20);
         FileOps::forgetHistory();
     }
 

@@ -1715,7 +1715,7 @@ static void queueRecentValidation(const QString &path, quint64 seq, const QDateT
                                   const QString &destination, const QString &desktopSource,
                                   quint64 expectedGeneration,
                                   std::shared_ptr<InFlightRecordOp> inFlight) {
-    FolderModel::listingPool().start(
+    FolderModel::listingPool(path).start(
         [path, seq, openedAt, destination, desktopSource, expectedGeneration, inFlight = std::move(inFlight)]() mutable {
             const QFileInfo info(path);
             if (!info.exists() || !info.isFile())
@@ -1797,7 +1797,7 @@ void FolderModel::recordRecentAsync(const QString &path) {
     }
     // Capture the persisted generation immediately before queuing so a
     // cross-process clear while worker tasks are waiting is never missed, then
-    // validate the opened path on listingPool() so a stalled mount cannot block
+    // validate the opened path on its listing pool so a stalled mount cannot block
     // local Recents writes or Clear Recents.
     queueRecentValidation(path, seq, openedAt, destination, desktopSource,
                           readRecentGeneration(destination), std::move(inFlight));
@@ -2185,7 +2185,13 @@ void FolderModel::countFolders(quint64 generation, bool again) {
     });
     const auto latest = m_latest;
     const auto latestCount = m_latestCount;
-    watcher->setFuture(QtConcurrent::run([folders, showHidden, latest, generation, latestCount, countGeneration](QPromise<QVector<FolderRef>> &promise) mutable {
+    // Those on other machines wait on them there, and hold up nothing here.
+    QStringList remote;
+    for (const FolderRef &folder : std::as_const(folders))
+        if (Mounter::remote(folder.path))
+            remote << folder.path;
+    QThreadPool *pool = remote.isEmpty() ? QThreadPool::globalInstance() : Mounter::pool(remote);
+    watcher->setFuture(QtConcurrent::run(pool, [folders, showHidden, latest, generation, latestCount, countGeneration](QPromise<QVector<FolderRef>> &promise) mutable {
         // Overtaken (another folder, a re-read, or a newer count), the counts
         // would be thrown away, so it stops instead of listing every subfolder.
         const auto overtaken = [&] { return *latest != generation || *latestCount != countGeneration; };
