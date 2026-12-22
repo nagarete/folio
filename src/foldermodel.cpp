@@ -1,4 +1,5 @@
 #include "foldermodel.h"
+#include "mounter.h"
 #include "fileops.h"
 
 #include <QCache>
@@ -37,7 +38,9 @@
 #include <tuple>
 #include <dirent.h>
 #include <fcntl.h>
+#include <sys/inotify.h>
 #include <sys/stat.h>
+#include <unistd.h>
 
 static QString desktopRecentFile() {
     return QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation)
@@ -347,7 +350,7 @@ void FolderModel::setItems(const QVariantList &items) {
     m_items = items;
     emit itemsChanged();
     // A plugin's view follows its polls.
-    if (!m_parsing && isPluginView(m_path))
+    if (!m_parsing && listsItems(m_path))
         reload();
 }
 
@@ -368,6 +371,8 @@ void FolderModel::setPath(const QString &path) {
         m_watcher.removePaths(m_watcher.directories());
     if (!m_watcher.files().isEmpty())
         m_watcher.removePaths(m_watcher.files());
+    m_remoteChanges.reset();
+    m_remoteWatch.reset();
     m_path = clean;
     m_recountAll = false;
     m_expanded.clear();
@@ -420,8 +425,22 @@ void FolderModel::loadPath() {
     // Plugins' views have nothing to watch: their plugins are polled. Recents
     // also watches its parent because its first listing may create the file,
     // and QSaveFile replaces it by renaming a temporary file into place.
-    if (!isPluginView(m_path)) {
-        if (m_path == recentPath()) {
+    if (!listsItems(m_path)) {
+        if (Mounter::remote(m_path)) {
+            m_remoteWatch = std::shared_ptr<int>(new int(::inotify_init1(IN_NONBLOCK | IN_CLOEXEC)), [](int *fd) {
+                if (*fd >= 0)
+                    ::close(*fd);
+                delete fd;
+            });
+            if (const int fd = *m_remoteWatch; fd >= 0) {
+                m_remoteChanges = std::make_unique<QSocketNotifier>(fd, QSocketNotifier::Read);
+                connect(m_remoteChanges.get(), &QSocketNotifier::activated, this, [this, fd] {
+                    char events[4096];
+                    while (::read(fd, events, sizeof events) > 0) { }
+                    m_debounce.start();
+                });
+            }
+        } else if (m_path == recentPath()) {
             const QString file = recentFile();
             const QString directory = QFileInfo(file).absolutePath();
             QDir().mkpath(directory);
@@ -1965,7 +1984,7 @@ void FolderModel::reload() {
     const QStringList filter = m_filter;
     const QStringList expanded = expandable() ? QStringList(m_expanded.begin(), m_expanded.end()) : QStringList();
     // A search of a folder shows its matches as they're found.
-    if (!query.isEmpty() && path != recentPath() && !isPluginView(path) && !isTrash(path)) {
+    if (!query.isEmpty() && path != recentPath() && !listsItems(path) && !isTrash(path)) {
         searchHere(generation);
         return;
     }
@@ -2008,18 +2027,22 @@ void FolderModel::reload() {
         countFolders(generation, std::exchange(m_recountAll, false));
     });
     const QString recentXbel = path == recentPath() ? recentFile() : QString();
-    watcher->setFuture(QtConcurrent::run(&FolderModel::listingPool(), [path, recentXbel, showHidden, sort, foldersFirst, query, items, filter, expanded, latest, generation, locale] {
+    watcher->setFuture(QtConcurrent::run(&FolderModel::listingPool(), [path, recentXbel, showHidden, sort, foldersFirst, query, items, filter, expanded, latest, generation, locale, watch = m_remoteWatch] {
         QString error;
         const auto overtaken = [&] { return *latest != generation; };
         // Finding the drives' trash looks over every mount, so it's done here,
         // off the window's thread.
         const QStringList trashDirs = isTrash(path) ? FileOps::trashDirs() : QStringList();
-        auto entries = isPluginView(path) ? listItems(items, query)
+        // Before it's listed, so nothing changes unseen in between.
+        if (watch && *watch >= 0)
+            ::inotify_add_watch(*watch, QFile::encodeName(path).constData(),
+                                IN_ATTRIB | IN_MOVE | IN_CREATE | IN_DELETE | IN_DELETE_SELF);
+        auto entries = listsItems(path) ? listItems(items, query)
                      : isTrash(path) ? listTrash(trashDirs, query, showHidden, sort, overtaken, 1000, locale, filter, foldersFirst)
                      : path == recentPath() ? listRecent(recentXbel, showHidden, 200, overtaken)
                      : list(path, showHidden, sort, &error, overtaken, locale, foldersFirst);
         const CompiledFilter compiledFilter(filter);
-        if (!isPluginView(path) && !compiledFilter.empty)
+        if (!listsItems(path) && !compiledFilter.empty)
             entries.removeIf([&](const Entry &entry) { return !compiledFilter.matches(entry); });
         // Every folder opened in place, read again with it; one that can't
         // be is told by its error.

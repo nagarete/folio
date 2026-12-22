@@ -85,6 +85,7 @@ Rectangle {
         switch (icon) {
         case "home": return qsTr("Home")
         case "recent": return qsTr("Recents")
+        case "network": return qsTr("Network")
         case "trash": return qsTr("Trash")
         }
         return ""
@@ -272,6 +273,11 @@ Rectangle {
                     best = p.path
             }
         }
+        // The Network view is where a server's folders are, unless a
+        // plugin's row or a pin is closer.
+        if (best === "" && !pluginRows.some(row => row.root !== undefined && inside(row.root))
+            && (here.startsWith("network:") || (places.network && places.network.servers.some(server => server.folder && inside(server.folder)))))
+            return "network:"
         return best
     }
 

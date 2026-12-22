@@ -79,7 +79,7 @@ FocusScope {
     readonly property bool editingPath: pathBar.editing
     // Whether a modal dialog or the shortcuts overlay covers the pane.
     readonly property bool modalOpen: asking || (!!host && (!!host.helpVisible || !!host.chooserAsking))
-    readonly property bool typing: modalOpen || pathBar.editing || pathBar.searchFocused || (!!host && !!host.chooserTyping)
+    readonly property bool typing: modalOpen || (!!connectBar.item && connectBar.item.typing) || pathBar.editing || pathBar.searchFocused || (!!host && !!host.chooserTyping)
     // Whether one of the pane's dialogs is up, waiting on an answer.
     readonly property bool asking: (!!dialogLoader.item && dialogLoader.item.visible)
                                 || !!fileOps.clash.name
@@ -154,11 +154,24 @@ FocusScope {
     readonly property bool inTrash: fileOps.inTrash(backend.path)
     // Plugins' views list items, not files: there's nothing to copy, move,
     // rename, make, pin or preview there, only items to open.
-    readonly property bool inView: backend.path.startsWith("plugin:")
+    // The Network view, and in it a Windows host's shares, are such lists too.
+    readonly property bool inNetwork: backend.path === "network:"
+    readonly property bool inHost: backend.path.startsWith("network:") && !inNetwork
+    readonly property bool inView: backend.path.startsWith("plugin:") || inNetwork || inHost
     readonly property bool fileKeys: keys && !inView
-    Binding { target: backend.folder; property: "items"; value: (plugins.views[backend.path] || {}).items || [] }
+    Binding { target: backend.folder; property: "items"; value: {
+            translator.language // Servers' details are labelled in C++, which retranslating QML doesn't redo.
+            return pane.inNetwork ? places.network.servers
+                 : pane.inHost ? places.network.shares[backend.path.slice(8)] || []
+                 : (plugins.views[backend.path] || {}).items || []
+        }
+    }
     // In a file chooser, only the files that fit the app's filter.
     Binding { target: backend.folder; property: "filter"; value: chooser ? chooser.patterns : [] }
+    function forgetServer() {
+        if (current.path && !places.network.server(current.path).connected)
+            places.network.forget(current.path)
+    }
     function deleteSelected() {
         const paths = pane.selectedPaths()
         if (pane.inTrash)
@@ -220,7 +233,8 @@ FocusScope {
     Shortcut { sequences: [StandardKey.Paste]; enabled: pane.fileKeys; onActivated: fileOps.paste(backend.path) }
     // "Yank": the selected path (or the folder's) as text, for a terminal.
     Shortcut { sequence: "Ctrl+Shift+C"; enabled: pane.fileKeys; onActivated: { const paths = pane.selectedPaths(); fileOps.yank(paths.length > 0 ? paths : [backend.path]) } }
-    Shortcut { sequence: "Delete"; enabled: pane.fileKeys; onActivated: pane.deleteSelected() }
+    // In the Network view, Delete takes a server used before off the list.
+    Shortcut { sequence: "Delete"; enabled: pane.fileKeys || (pane.keys && pane.inNetwork); onActivated: pane.inNetwork ? pane.forgetServer() : pane.deleteSelected() }
     // Shift+Delete skips the trash, after asking.
     Shortcut { sequence: "Shift+Del"; enabled: pane.fileKeys; onActivated: pane.confirmDelete(pane.selectedPaths()) }
     // Nothing selected (an empty folder, or a click on empty space): the
@@ -240,14 +254,14 @@ FocusScope {
     // Escape stops file work under way; otherwise it dismisses a problem
     // the banner says, narrows a selection of several back to the cursor,
     // then ends a search.
-    Shortcut { sequence: "Escape"; enabled: pane.keys && fileOps.busy.length > 0; onActivated: fileOps.cancel() }
+    Shortcut { sequence: "Escape"; enabled: pane.keys && (fileOps.busy.length > 0 || backend.connecting === true); onActivated: fileOps.busy.length > 0 ? fileOps.cancel() : backend.stopConnecting() }
     // The banner's buttons stay out of the keyboard's way, as Cancel does:
     // Escape stops the work under way, and with Shift, lets go of all that
     // waits behind it.
     Shortcut { sequence: "Shift+Escape"; enabled: pane.keys && (fileOps.queued || 0) > 0; onActivated: fileOps.clearQueue() }
     Shortcut {
         sequence: "Escape"
-        enabled: pane.keys && fileOps.busy.length === 0
+        enabled: pane.keys && fileOps.busy.length === 0 && backend.connecting !== true
                  && (backend.message.length > 0 || backend.folder.selectedCount > 1
                      || backend.folder.query.length > 0 || backend.folder.narrow.length > 0)
         onActivated: {
@@ -271,7 +285,12 @@ FocusScope {
     Shortcut { sequences: [StandardKey.New]; enabled: pane.paneKeys; onActivated: backend.newWindow() }
     Shortcut { sequence: "Ctrl+Shift+N"; enabled: pane.fileKeys && !pane.inTrash; onActivated: pane.openNewFolder(backend.path) }
     // Works from the path and search fields too; pressed again in the path bar, it selects the path to replace.
-    Shortcut { sequences: ["Ctrl+L", "Alt+D"]; enabled: pane.viewKeys; onActivated: pathBar.editPath() }
+    // In the Network view the first press goes to its own field.
+    Shortcut {
+        sequences: ["Ctrl+L", "Alt+D"]
+        enabled: pane.viewKeys
+        onActivated: connectBar.item && !connectBar.item.typing ? connectBar.item.edit() : pathBar.editPath()
+    }
     // Pins the selected folder, or the folder being shown when a file is
     // selected; pressed again, unpins it.
     Shortcut { sequence: "Ctrl+P"; enabled: pane.viewKeys && !pane.inView; onActivated: pane.togglePin(pane.current.isDir ? pane.current.path : backend.path) }
@@ -293,7 +312,7 @@ FocusScope {
     Shortcut { sequence: "Ctrl+S"; enabled: pane.viewKeys; onActivated: pane.stepSort(1) }
     Shortcut { sequence: "Ctrl+Shift+S"; enabled: pane.viewKeys; onActivated: pane.stepSort(-1) }
     Shortcut { sequence: "Ctrl+Alt+S"; enabled: pane.viewKeys; onActivated: pane.toggleFoldersFirst() }
-    Shortcut { sequences: ["F5", "Refresh"]; enabled: pane.viewKeys; onActivated: { backend.folder.reload(); places.refresh(); plugins.refresh() } }
+    Shortcut { sequences: ["F5", "Refresh"]; enabled: pane.viewKeys; onActivated: { if (pane.inHost) places.network.loadShares(backend.path.slice(8)); else backend.folder.reload(); if (places.network) places.network.refresh(); places.refresh(); plugins.refresh() } }
     // A letter or a digit typed over the files narrows the folder to the
     // items whose names have what's typed (see PathBar.narrowBy). Whatever
     // the view leaves (it takes the arrows and paging) comes up to here.
@@ -595,11 +614,12 @@ FocusScope {
                 // the keyboard with the files, since the button goes once
                 // the work stops.
                 PlainButton {
-                    visible: statusBanner.showingFileWork
+                    readonly property bool connecting: backend.connecting === true && bannerText.text === backend.busy
+                    visible: statusBanner.showingFileWork || connecting
                     focusPolicy: Qt.NoFocus
                     implicitHeight: Math.max(Math.round(28 * theme.textScale), Math.ceil(implicitContentHeight) + 8)
                     text: qsTr("Cancel")
-                    onClicked: fileOps.cancel()
+                    onClicked: connecting ? backend.stopConnecting() : fileOps.cancel()
                 }
                 IconButton {
                     visible: backend.message.length > 0
@@ -768,6 +788,17 @@ FocusScope {
             }
         }
 
+        // The Network view connects to a server by its address, and lets go
+        // of the one selected.
+        Loader {
+            id: connectBar
+            Layout.fillWidth: true
+            active: pane.inNetwork
+            visible: active
+            source: "ConnectBar.qml"
+            onLoaded: item.pane = pane
+        }
+
         Item { implicitHeight: 16 }
 
         // Columns, list or grid: each takes the folder's model and keeps the
@@ -822,6 +853,7 @@ FocusScope {
                 text: searching ? qsTr("Searching…")
                     : backend.folder.query || backend.folder.narrow
                       ? qsTr("Nothing matches “%1”").arg(backend.folder.query || backend.folder.narrow)
+                    : pane.inNetwork ? qsTr("No servers yet") : pane.inHost ? qsTr("No shared folders")
                     : plugins.views[backend.path] && plugins.views[backend.path].empty
                       ? plugins.views[backend.path].empty : qsTr("This folder is empty")
                 color: theme.secondaryForeground

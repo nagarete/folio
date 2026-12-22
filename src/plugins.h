@@ -127,7 +127,9 @@ public:
     // submenus, each in plugin id order. Each is {plugin, id, label, menu},
     // `menu` being "main" or "share", and a submenu has `targets`:
     // [{id, name}...].
-    Q_INVOKABLE QVariantList actionsFor(const QStringList &paths) const;
+    // Those of them that are `folders` is asked of the disk, but for the
+    // ones on another machine, which might not answer.
+    Q_INVOKABLE QVariantList actionsFor(const QStringList &paths, const QStringList &folders = {}) const;
     // Runs an action on the paths (sent to the item `target` for a
     // submenu), then hands `done` what it asks for. Returns what the status
     // bar says meanwhile.

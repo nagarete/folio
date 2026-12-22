@@ -308,6 +308,9 @@ public:
     static QString linkProblem(const QString &path);
     // Opens the file in that app; a sentence saying why not when it can't.
     static QString openInDefaultApp(const QString &path);
+    // The same, with the default app looked up already (defaultAppFor), and
+    // the file not read again; empty for none.
+    static QString openInApp(const QString &path, const QString &appId);
     // Whether the item at `path` is on the drive `folder` is on.
     static bool sameDrive(const QString &path, const QString &folder);
     // The home trash, where g_file_trash puts things: $XDG_DATA_HOME/Trash.
@@ -412,6 +415,11 @@ private:
     template <typename Work, typename Done>
     bool inBackground(const std::function<QString(const Job &)> &label, Work work, Done done, Lane lane = Lane::Files,
                       QStringList activePaths = {});
+    // The same, for a quick thing asked of another machine, which may never
+    // answer: cancelled, or after 15 seconds, it's no longer waited for and
+    // whatever it still says is ignored.
+    template <typename Work, typename Done>
+    bool askServer(const QString &label, Work work, Done done, const QStringList &activePaths = {});
     // Runs a quick delete/trash off the UI thread alongside active file work
     // in this pane, as long as its paths don't overlap any active or pending work.
     template <typename Work, typename Done>
@@ -480,6 +488,8 @@ private:
     // The clipboard's cut items, read once each time it changes.
     QSet<QString> m_cut;
     std::shared_ptr<Job> m_job;
+    // Stops waiting for another machine (see askServer), while it's asked.
+    std::function<void()> m_letGo;
     // The lane this pane's work under way is counted in.
     std::optional<Lane> m_lane;
     // Paths touched by this pane's running job or side deletes, so a delete

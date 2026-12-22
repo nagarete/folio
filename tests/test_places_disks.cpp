@@ -127,10 +127,262 @@ public:
     }
 };
 
+// GIO's network mounts, stood in for as the phones are.
+class FakeNetworkMounts : public NetworkMounts {
+public:
+    explicit FakeNetworkMounts(QObject *parent = nullptr) : NetworkMounts(Unwatched{}, parent) {}
+
+    QList<Mount> now;
+    QStringList calls;
+    QList<quint64> requests;
+
+    QList<Mount> mounts() const override { return now; }
+    void unmount(const QString &uri, quint64 request, bool force) override
+    {
+        calls << (force ? "force " : "unmount ") + uri;
+        requests << request;
+    }
+    void listShares(const QString &uri, quint64 request) override
+    {
+        calls << "list " + uri;
+        requests << request;
+    }
+    void set(const QList<Mount> &mounts)
+    {
+        now = mounts;
+        emit changed();
+    }
+};
+
 class PlacesDisksTests : public FolioTestBase {
     Q_OBJECT
 
 private slots:
+    void sshHostsComeFromTheConfig()
+    {
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkpath("more"));
+        write(dir.filePath("more/extra"), "Host attic\n  HostName 10.0.0.9\n");
+        write(dir.filePath("config"), "# mine\nHost studio workshop\n  User maya\n"
+                                      "Host=garage\nHost \"shed\" *.example.com !cellar box-?\n"
+                                      "Host code\n  HostName git.example.com\n  User git\n"
+                                      "Match host studio\n  Port 22\nInclude more/*\nHost studio\n");
+        QCOMPARE(Network::sshHosts(dir.filePath("config")), QStringList({"studio", "workshop", "garage", "shed", "attic"}));
+        QVERIFY(Network::sshHosts(dir.filePath("none")).isEmpty());
+        // One that includes itself is read, not read forever.
+        write(dir.filePath("loop"), "Host studio\nInclude loop\n");
+        QCOMPARE(Network::sshHosts(dir.filePath("loop")), QStringList({"studio"}));
+    }
+
+    void networkListsServersOnce()
+    {
+        QTemporaryDir dir;
+        write(dir.filePath("ssh"), "Host studio\n");
+        const QString file = dir.filePath("folio/servers.json");
+        Network network(file, dir.filePath("ssh"));
+        auto *mounts = new FakeNetworkMounts(&network);
+        network.watch(mounts);
+        const auto listed = [](const Network &n) {
+            QStringList rows;
+            for (const QVariant &item : n.servers())
+                rows << item.toMap().value("name").toString() + " | " + item.toMap().value("subtitle").toString();
+            return rows;
+        };
+        QCOMPARE(listed(network), QStringList({"studio | From SSH"}));
+
+        // Used, it's kept, by the name GVfs gives it once it's mounted, and
+        // stays once disconnected and in the next Folio.
+        network.remember("smb://nas/media");
+        QCOMPARE(listed(network), QStringList({"media on nas | Not connected", "studio | From SSH"}));
+        const NetworkMounts::Mount media{"Media on NAS", "smb://nas/media/", Mounter::root() + "/smb-share:server=nas,share=media", true};
+        const NetworkMounts::Mount studio{"studio", "sftp://studio/", Mounter::root() + "/sftp:host=studio", true};
+        mounts->set({media, studio});
+        QCOMPARE(listed(network), QStringList({"Media on NAS | Connected", "studio | Connected"}));
+        QCOMPARE(network.nameAt(media.path), QString("Media on NAS"));
+        QCOMPARE(network.server("smb://nas/media").value("connected").toBool(), true);
+
+        // Panes leave a server before it's let go of, once however often it's
+        // asked, and a server that won't go says why.
+        QSignalSpy leaving(&network, &Network::leaving), failed(&network, &Network::failed);
+        network.disconnectFrom("smb://nas/media");
+        network.disconnectFrom("smb://nas/media/");
+        QCOMPARE(leaving.count(), 1);
+        QCOMPARE(leaving.first().first().toString(), media.path);
+        QCOMPARE(listed(network).first(), QString("Media on NAS | Disconnecting…"));
+        QCOMPARE(mounts->calls, QStringList({"unmount smb://nas/media/"}));
+        emit mounts->unmounted(mounts->requests.last(), media.uri, "it's in use");
+        QCOMPARE(failed.first().first().toString(), QString("Media on NAS didn't disconnect. Disconnect again to force it. (it's in use)"));
+        // Asked again it's forced, and only then.
+        network.disconnectFrom("smb://nas/media");
+        QCOMPARE(mounts->calls.last(), QString("force smb://nas/media/"));
+        emit mounts->unmounted(mounts->requests.last(), media.uri, {});
+        QCOMPARE(failed.count(), 1);
+        network.disconnectFrom("smb://nas/media");
+        QCOMPARE(mounts->calls.last(), QString("unmount smb://nas/media/"));
+
+        mounts->set({});
+        QCOMPARE(listed(network), QStringList({"Media on NAS | Not connected", "studio | From SSH"}));
+        Network next(file, dir.filePath("ssh"));
+        QCOMPARE(listed(next), listed(network));
+        // What it remembers holds no password.
+        network.forget("smb://nas/media/");
+        QCOMPARE(listed(network), QStringList({"studio | From SSH"}));
+    }
+
+    void networkListsWhatAHostShares()
+    {
+        QTemporaryDir dir;
+        Network network(dir.filePath("servers.json"), dir.filePath("ssh"));
+        auto *mounts = new FakeNetworkMounts(&network);
+        network.watch(mounts);
+        QSignalSpy failed(&network, &Network::sharesFailed);
+        network.loadShares("smb://nas/");
+        network.loadShares("smb://nas/");
+        // Only the latest asking's answer counts.
+        emit mounts->listed(mounts->requests.first(), "smb://nas/", {{"old", "smb://nas/old"}}, {});
+        QVERIFY(network.shares().isEmpty());
+        emit mounts->listed(mounts->requests.last(), "smb://nas/", {{"photos", "smb://nas/photos"}, {"Media", "smb://nas/Media"}}, {});
+        const QVariantList shares = network.shares().value("smb://nas/").toList();
+        QCOMPARE(shares.size(), 2);
+        QCOMPARE(shares.first().toMap().value("path").toString(), QString("smb://nas/Media"));
+        network.loadShares("smb://nas/");
+        emit mounts->listed(mounts->requests.last(), "smb://nas/", {}, "it didn't answer");
+        QCOMPARE(failed.first().at(1).toString(), QString("Couldn't list the folders on nas: it didn't answer"));
+    }
+
+    void networkIsAPlaceRightBeforeTrash()
+    {
+        QTemporaryDir home;
+        Places places(home.path());
+        QStringList icons;
+        for (const QVariant &place : places.places())
+            icons << place.toMap().value("icon").toString();
+        QCOMPARE(icons.mid(icons.size() - 3), QStringList({"recent", "network", "trash"}));
+        Backend backend(home.path());
+        backend.setPlaces(&places);
+        places.network()->remember("sftp://studio/");
+        backend.navigate("network:");
+        QCOMPARE(backend.path(), QString("network:"));
+        QCOMPARE(backend.title(), QString("Network"));
+        backend.folder()->setItems(places.network()->servers());
+        QTRY_COMPARE(backend.folder()->count(), 1);
+        QCOMPARE(backend.folder()->get(0).value("path").toString(), QString("sftp://studio/"));
+        QCOMPARE(backend.folder()->get(0).value("kind").toString(), QString("item"));
+        // Nothing is above it, and it isn't where a new window opens.
+        backend.goUp();
+        QCOMPARE(backend.path(), QString("network:"));
+        // A name isn't an address, and says how to write one.
+        QVERIFY(!backend.connectTo("nas"));
+        QVERIFY(backend.message().contains("smb://nas/media"));
+        QVERIFY(!backend.connecting());
+    }
+
+    void aHostsSharesAreAViewUnderNetwork()
+    {
+        QTemporaryDir home;
+        Places places(home.path());
+        auto *mounts = new FakeNetworkMounts(&places);
+        places.network()->watch(mounts);
+        Backend backend(home.path());
+        backend.setPlaces(&places);
+        backend.navigate(home.path());
+        emit backend.mounter()->hostMounted("smb://nas/");
+        QCOMPARE(mounts->calls, QStringList({"list smb://nas/"}));
+        QVERIFY(backend.connecting());
+        emit mounts->listed(mounts->requests.last(), "smb://nas/", {{"media", "smb://nas/media"}}, {});
+        QCOMPARE(backend.path(), QString("network:smb://nas/"));
+        QVERIFY(!backend.connecting());
+        QCOMPARE(backend.crumbs().size(), 2);
+        QCOMPARE(backend.title(), QString("nas"));
+        backend.goUp();
+        QCOMPARE(backend.path(), QString("network:"));
+        // Given up on, a late answer takes nobody anywhere.
+        emit backend.mounter()->hostMounted("smb://attic/");
+        backend.stopConnecting();
+        emit mounts->listed(mounts->requests.last(), "smb://attic/", {{"old", "smb://attic/old"}}, {});
+        QCOMPARE(backend.path(), QString("network:"));
+        QVERIFY(!Mounter::isHost("smb://nas/media"));
+        QVERIFY(!Mounter::isHost("sftp://nas/"));
+    }
+
+    void connectingEndsWhenAServerDoesntAnswer()
+    {
+        Mounter mounter;
+        QSignalSpy failed(&mounter, &Mounter::failed);
+        const auto connecting = [&] {
+            mounter.m_operation = g_mount_operation_new();
+            mounter.m_patience.start(20);
+        };
+        connecting();
+        QTRY_COMPARE(failed.count(), 1);
+        QCOMPARE(failed.first().first().toString(), QString("it didn't answer"));
+        QVERIFY(!mounter.busy());
+        // The time the user takes over a password isn't the server's.
+        connecting();
+        mounter.setAsking(true);
+        QTest::qWait(60);
+        QVERIFY(mounter.busy());
+        QCOMPARE(failed.count(), 1);
+        mounter.setAsking(false);
+        // Called off, there's nothing to say.
+        mounter.cancel();
+        QVERIFY(!mounter.busy());
+        QCOMPARE(failed.count(), 2);
+        QVERIFY(failed.last().first().toString().isEmpty());
+    }
+
+    void anotherMachinesFoldersArentAskedOnTheWindowsThread()
+    {
+        // Mounts that aren't there: whatever is said of them comes from
+        // their paths.
+        const QString media = Mounter::root() + "/smb-share:server=folio-test,share=media";
+        const QString photos = Mounter::root() + "/smb-share:server=folio-test,share=photos";
+        QVERIFY(FileOps::sameDrive(media + "/a", media + "/b"));
+        QVERIFY(!FileOps::sameDrive(media + "/a", photos));
+        QVERIFY(!FileOps::sameDrive(QDir::homePath(), media));
+        FileOps ops;
+        QVERIFY(ops.canDrop({QUrl::fromLocalFile(media + "/a/x")}, media));
+        QVERIFY(!ops.canDrop({QUrl::fromLocalFile(media + "/x")}, media));
+        QVERIFY(!ops.canDrop({QUrl::fromLocalFile(media + "/a")}, media + "/a/b"));
+
+        // What's made there is waited for in the background, and a wait
+        // given up on ends at once, whatever is answered later.
+        QSignalSpy failed(&ops, &FileOps::failed);
+        QCOMPARE(ops.createFolder(media, "Films"), QString());
+        QVERIFY(!ops.busy().isEmpty());
+        QTRY_COMPARE(failed.count(), 1);
+        QCOMPARE(failed.first().first().toString(), QString("Couldn't create a folder here."));
+        QVERIFY(ops.busy().isEmpty());
+        QCOMPARE(ops.rename(media + "/a", "b"), QString());
+        ops.cancel();
+        QVERIFY(ops.busy().isEmpty());
+        QTest::qWait(100);
+        QCOMPARE(failed.count(), 1);
+
+        // A pin there shows while its server is connected.
+        QTemporaryDir home;
+        Places places(home.path());
+        auto *mounts = new FakeNetworkMounts(&places);
+        places.network()->watch(mounts);
+        mounts->set({{"media on folio-test", "smb://folio-test/media/", media, true}});
+        QCOMPARE(places.pin(media + "/Films"), QString());
+        QCOMPARE(places.pinned().size(), 1);
+        mounts->set({});
+        QCOMPARE(places.pinned().size(), 0);
+        mounts->set({{"media on folio-test", "smb://folio-test/media/", media, true}});
+        QCOMPARE(places.pinned().size(), 1);
+
+        // Gone to at once, it's the listing that says it isn't there.
+        Backend backend(home.path());
+        backend.setPlaces(&places);
+        backend.navigate(media);
+        QCOMPARE(backend.path(), media);
+        QCOMPARE(backend.title(), QString("media on folio-test"));
+        QTRY_VERIFY(!backend.folder()->error().isEmpty());
+        backend.goUp();
+        QCOMPARE(backend.path(), QString("network:"));
+    }
+
     void drivesChangeOnlyWhileNoFilesDo()
     {
         // A drive's change waits for every pane's file work, which may be
@@ -207,7 +459,7 @@ private slots:
         QVERIFY(QString::fromUtf8(g_mount_operation_get_domain(operation)).isEmpty());
     }
 
-    void placesLeadWithHomeRecentsAndTrash()
+    void placesLeadWithHomeRecentsNetworkAndTrash()
     {
         // Home is one row, however many folders are in it, whatever an
         // older Folio left in its list of folders hidden from Home.
@@ -223,7 +475,7 @@ private slots:
             QStringList icons;
             for (const QVariant &place : places.places())
                 icons << place.toMap().value("icon").toString();
-            QCOMPARE(icons, QStringList({"home", "recent", "trash"}));
+            QCOMPARE(icons, QStringList({"home", "recent", "network", "trash"}));
             QCOMPARE(places.places().first().toMap().value("path").toString(), home.path());
             QVERIFY(places.pinned().isEmpty());
         }

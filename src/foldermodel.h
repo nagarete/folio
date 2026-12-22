@@ -5,6 +5,7 @@
 #include <functional>
 #include <QDateTime>
 #include <QFileSystemWatcher>
+#include <QSocketNotifier>
 #include <QLocale>
 #include <QStringList>
 #include <QThreadPool>
@@ -197,6 +198,12 @@ public:
     // whose names contain `query` (ignoring case), or all of them.
     static bool isPluginView(const QString &path) { return path.startsWith("plugin:") && !path.contains('/'); }
     static QVector<Entry> listItems(const QVariantList &items, const QString &query = {});
+    // The Network view: the servers known, and at network:<address> what a
+    // Windows host shares. Listed as a plugin's items are, each by its own
+    // address (smb://nas/media).
+    static QString networkPath() { return QStringLiteral("network:"); }
+    static bool isNetworkView(const QString &path) { return path.startsWith("network:"); }
+    static bool listsItems(const QString &path) { return isPluginView(path) || isNetworkView(path); }
     // The trash is the home trash's files folder, and it lists every trash's:
     // what's deleted on another drive goes to that drive's own.
     static bool isTrash(const QString &path);
@@ -204,8 +211,8 @@ public:
                                     const QString &sort, const std::function<bool()> &stop = {}, int limit = 1000,
                                     const QLocale &locale = QLocale(), const QStringList &filter = {},
                                     bool foldersFirst = false);
-    // Recents and plugins' views: lists of their own, not folders.
-    static bool isView(const QString &path) { return path == recentPath() || isPluginView(path); }
+    // Recents, Network and plugins' views: lists of their own, not folders.
+    static bool isView(const QString &path) { return path == recentPath() || listsItems(path); }
     static QString kindForMime(const QString &mime, const QString &extension = {});
     // Refines `currentKind` from a content-sniffed MIME type, keeping a specific
     // extension-derived kind when sniffing only yields a generic kind ("text" or "other").
@@ -319,6 +326,12 @@ private:
     // Whether a full recount is deferred (requested while loading) or under way.
     bool m_recountAll = false;
     QFileSystemWatcher m_watcher;
+    // A folder on another machine, watched for what this one changes there.
+    // QFileSystemWatcher asks about a folder on the thread it's added from,
+    // so the listing adds this one instead, on its own thread, which can
+    // wait. The descriptor closes once nothing uses it.
+    std::shared_ptr<int> m_remoteWatch;
+    std::unique_ptr<QSocketNotifier> m_remoteChanges;
     QTimer m_debounce;
     QTimer m_staleClear;
 };

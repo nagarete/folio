@@ -3,8 +3,12 @@
 #include <QHash>
 #include <QObject>
 #include <QString>
+#include <QTimer>
+
+class QThreadPool;
 
 typedef struct _GMountOperation GMountOperation;
+typedef struct _GCancellable GCancellable;
 
 // Mounts other machines (sftp://, smb://, anything GVfs mounts) through GIO,
 // the way Nautilus does, so they land under GVfs where every app can see
@@ -49,6 +53,19 @@ public:
     // where its row is lit): worked out for SFTP, whose mount is named by
     // the URL alone, and known for the rest once mounted; empty otherwise.
     static QString root();
+    // Whether `path` is on another machine (or a phone), under GVfs. Asking
+    // the filesystem about one waits on that machine, which may never
+    // answer, so nothing does on the window's thread.
+    static bool remote(const QString &path) { return path.startsWith(root() + '/'); }
+    // Threads for asking other machines, never torn down: one stuck on a
+    // machine that went away holds up neither other work nor Folio's
+    // quitting.
+    static QThreadPool *pool();
+    // The mount's own folder, for a path anywhere in it.
+    static QString mountOf(const QString &path) { return path.section('/', 0, 5); }
+    // Whether `url` names a Windows host and none of its shares, which GVfs
+    // lists but gives no folder.
+    static bool isHost(const QString &url);
     static QString folderFor(const QString &url);
     // The folder `url` itself opens, inside its mount; empty when unknown.
     static QString destinationFor(const QString &url);
@@ -63,12 +80,14 @@ public:
     Q_INVOKABLE void connectAsGuest();
     // The user's answer to a question, by its place among the choices.
     Q_INVOKABLE void choose(int choice);
-    // Closes the password request and abandons the mount.
+    // Closes the password request, if there's one, and abandons the mount.
     Q_INVOKABLE void cancel();
 
 signals:
     void askingChanged();
     void mounted(const QString &path);
+    // Connected to a Windows host itself, whose shares can now be listed.
+    void hostMounted(const QString &url);
     void failed(const QString &error);
 
 private:
@@ -77,8 +96,16 @@ private:
     friend class PlacesDisksTests;
     void setAsking(bool asking);
     void finish();
+    // Stops waiting: GVfs is told, and whatever it still answers is ignored.
+    void abandon();
 
     GMountOperation *m_operation = nullptr;
+    GCancellable *m_cancellable = nullptr;
+    // The mount waited for, which an answer has to be to.
+    quint64 m_request = 0;
+    // How long a server gets to answer, not counting the time a question
+    // to the user is up. GVfs has limits of its own, some of them minutes.
+    QTimer m_patience;
     bool m_verified = false;
     QString m_url;
     bool m_asking = false;
