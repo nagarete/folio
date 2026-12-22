@@ -143,7 +143,9 @@ public:
     // Exports the object, then claims the bus name; false when another
     // chooser holds it. The factory builds the UI on the first dialog call,
     // so portal activation at login doesn't pay for windows never opened.
-    static bool registerOn(QObject *object, WindowsFactory windows);
+    // With `queue`, it waits in line behind the chooser that holds the name.
+    static bool registerOn(QObject *object, WindowsFactory windows, bool queue = false);
+    static void unregister();
 
 public slots:
     void OpenFile(const QDBusObjectPath &handle, const QString &appId, const QString &parentWindow,

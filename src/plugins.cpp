@@ -1,5 +1,6 @@
 #include "plugins.h"
 #include "mounter.h"
+#include "launched.h"
 #include "translator.h"
 
 #include <QCoreApplication>
@@ -546,6 +547,18 @@ void Plugins::refresh() {
     reload(true);
 }
 
+void Plugins::rest() {
+    m_resting = true;
+    for (QTimer *timer : std::as_const(m_timers))
+        timer->stop();
+}
+
+void Plugins::wake() {
+    if (!std::exchange(m_resting, false))
+        return;
+    refresh();
+}
+
 void Plugins::setLanguage(const QString &language) {
     if (language == m_language)
         return;
@@ -595,7 +608,8 @@ void Plugins::apply(const QList<Manifest> &manifests) {
         auto *timer = new QTimer(this);
         timer->setInterval(m.every * 1000);
         connect(timer, &QTimer::timeout, this, [this, id = m.id] { poll(id); });
-        timer->start();
+        if (!m_resting)
+            timer->start();
         m_timers.insert(m.id, timer);
     }
     // What plugins that went away printed goes with them.
@@ -991,12 +1005,15 @@ void Plugins::act(const Manifest &plugin, const QString &key, const QString &lab
     if (detach) {
         // Started and forgotten: a program with a window of its own.
         QProcess process;
+        qint64 pid = 0;
         Result result;
         // %1 is what was picked: a plugin's action, or its item.
         if (!prepare(process, plugin, command, environment))
             result.error = tr("%1 couldn't be started.").arg(label);
-        else if (!process.startDetached())
+        else if (!process.startDetached(&pid))
             result.error = tr("%1 couldn't be started: %2").arg(label, process.errorString());
+        else
+            Launched::toScope(pid, plugin.id);
         finish(done, result);
         return;
     }

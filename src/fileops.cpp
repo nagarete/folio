@@ -1,6 +1,7 @@
 #include "fileops.h"
 #include "disks.h"
 #include "foldermodel.h"
+#include "launched.h"
 #include "notifications.h"
 #include "previewer.h"
 
@@ -2773,6 +2774,13 @@ static GAppInfo *defaultAppInfo(const QString &mime) {
     return app;
 }
 
+// GIO started `app`; one that D-Bus started instead has no pid here.
+static void appLaunched(GAppLaunchContext *, GAppInfo *app, GVariant *details, gpointer) {
+    gint32 pid = 0;
+    if (details && g_variant_lookup(details, "pid", "i", &pid))
+        Launched::toScope(pid, QString::fromUtf8(g_app_info_get_id(app)).remove(".desktop"));
+}
+
 // Launches desktop app `appId` with `path`; returns empty on success (or
 // `missing` if `appId` isn't found), or a sentence saying why launch failed.
 static QString launchDesktopApp(const QString &path, const QString &appId, const QString &missing = {}) {
@@ -2782,13 +2790,16 @@ static QString launchDesktopApp(const QString &path, const QString &appId, const
     GList *files = g_list_append(nullptr, g_file_new_for_path(QFile::encodeName(path).constData()));
     GError *error = nullptr;
     QString problem;
-    if (!g_app_info_launch(G_APP_INFO(app), files, nullptr, &error))
+    GAppLaunchContext *context = g_app_launch_context_new();
+    g_signal_connect(context, "launched", G_CALLBACK(appLaunched), nullptr);
+    if (!g_app_info_launch(G_APP_INFO(app), files, context, &error))
         problem = FileOps::tr("Couldn't open %1 with %2: %3")
                       .arg(QFileInfo(path).fileName(), QString::fromUtf8(g_app_info_get_name(G_APP_INFO(app))),
                            QString::fromUtf8(error ? error->message : ""));
     if (error)
         g_error_free(error);
     g_list_free_full(files, g_object_unref);
+    g_object_unref(context);
     g_object_unref(app);
     if (problem.isEmpty())
         FolderModel::recordRecentAsync(path);
@@ -2956,7 +2967,10 @@ void FileOps::setDefaultApp(const QString &path, const QString &appId) {
 
 void FileOps::openTerminal(const QString &folder) {
     // xdg-terminal-exec starts the terminal Omarchy is set up with.
-    if (!QProcess::startDetached("xdg-terminal-exec", {"--dir=" + folder}, folder))
+    qint64 pid = 0;
+    if (QProcess::startDetached("xdg-terminal-exec", {"--dir=" + folder}, folder, &pid))
+        Launched::toScope(pid, "terminal");
+    else
         emit failed(tr("Couldn't start a terminal: xdg-terminal-exec isn't installed."));
 }
 

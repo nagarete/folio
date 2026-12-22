@@ -2,15 +2,18 @@
 
 #include <QDir>
 #include <QFileInfo>
+#include <QGuiApplication>
 #include <QQmlContext>
 #include <QQmlEngine>
 #include <QQuickWindow>
 #include <QUrl>
+#include <QScopeGuard>
 #include <utility>
 
 #include "backend.h"
 #include "fileops.h"
 #include "foreignparent.h"
+#include "instance.h"
 
 static void initQmlCache() {
     Q_INIT_RESOURCE(qmlcache_folio_core);
@@ -89,6 +92,11 @@ Windows::Pane Windows::makePane(QQmlComponent &component, QQmlContext *parent, Q
 }
 
 Backend *Windows::open(const QString &folder, const QString &select, QObject *chooser, const QString &parentWindow) {
+    // Matches a window to its desktop file, so the compositor and the launcher
+    // pick up the installed icon. A chooser's windows have an app id of their
+    // own, so a window rule can float them. Qt reads it as the window shows.
+    const auto appId = qScopeGuard([id = QGuiApplication::desktopFileName()] { QGuiApplication::setDesktopFileName(id); });
+    QGuiApplication::setDesktopFileName(Instance::appId(chooser ? "folio-chooser" : "folio"));
     Pane main = makePane(m_component, m_engine->rootContext(), chooser);
     auto *window = qobject_cast<QQuickWindow *>(main.item);
     if (!window) {
@@ -98,6 +106,8 @@ Backend *Windows::open(const QString &folder, const QString &select, QObject *ch
     if (!parentWindow.isEmpty())
         ForeignParent::attach(window, parentWindow);
     m_windows.prepend({main, {}});
+    if (m_windows.size() == 1)
+        emit opened();
     connect(window, &QQuickWindow::closing, this, [this, window] { close(window); });
 
     if (select.isEmpty()) {
@@ -123,8 +133,18 @@ void Windows::close(QObject *window) {
         // backend also closes its preview, if one is open.
         release(w.split);
         release(w.main);
+        emit closed();
+        if (m_windows.isEmpty())
+            emit emptied();
         return;
     }
+}
+
+void Windows::closeAll() {
+    const QList<Window> open = m_windows;
+    for (const Window &w : open)
+        if (auto *window = qobject_cast<QQuickWindow *>(w.main.item.data()))
+            window->close();
 }
 
 Windows::Window *Windows::find(QObject *window) {

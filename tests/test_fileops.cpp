@@ -22,6 +22,9 @@
 #include <thread>
 
 #include "filemanager1.h"
+#include "instance.h"
+#include "launched.h"
+#include "resident.h"
 
 // Runs the event loop as Folio's runs once its last window has closed: it
 // ends as soon as nothing holds the application, or fails after ten seconds.
@@ -5887,6 +5890,83 @@ private slots:
         QCOMPARE(busyStarts, 1);
         QCOMPARE(ops.undoName(), QString());
         QCOMPARE(everything(dir.path()), QStringList({"bad1.zip", "bad2.zip"}));
+    }
+
+    void residentOpensWindowsForItsOwnBuildAndDisplay()
+    {
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkdir("sub"));
+        write(dir.filePath("sub/file.txt"), "hi");
+        write(dir.filePath("folio"), "one build");
+
+        Translator translator;
+        Theme theme(dir.filePath("theme"));
+        Places places(dir.path());
+        Thumbnails thumbnails(dir.filePath("cache"));
+        Plugins plugins(QStringLiteral("en"), {});
+        QQmlEngine engine;
+        engine.addImageProvider("thumb", new ThumbnailProvider(&thumbnails));
+        engine.addImageProvider("plugin-icon", new PluginIconProvider);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("places", &places);
+        engine.rootContext()->setContextProperty("plugins", &plugins);
+
+        Windows windows(&engine, &plugins);
+        QSignalSpy first(&windows, &Windows::opened), last(&windows, &Windows::emptied);
+        const QString appId = QGuiApplication::desktopFileName();
+        const Resident::Client folio{dir.filePath("folio"), "wayland-1"};
+        Resident resident(&windows, folio);
+
+        // Another build, or another display, opens its own window.
+        QVERIFY(!resident.openFor({dir.filePath("other"), "wayland-1"}, dir.path(), {}, {}));
+        QVERIFY(!resident.openFor({dir.filePath("folio"), "wayland-2"}, dir.path(), {}, {}));
+        QVERIFY(!windows.latest());
+
+        QVERIFY(resident.openFor(folio, dir.filePath("sub"), "file.txt", "a-token"));
+        QCOMPARE(windows.latest()->path(), dir.filePath("sub"));
+        QTRY_COMPARE(windows.latest()->folder()->selectedPaths(), QStringList{dir.filePath("sub/file.txt")});
+        QVERIFY(!qEnvironmentVariableIsSet("XDG_ACTIVATION_TOKEN"));
+        QCOMPARE(QGuiApplication::desktopFileName(), appId);
+        QVERIFY(resident.openFor(folio, dir.path(), {}, {}));
+        QCOMPARE(first.count(), 1);
+        QCOMPARE(last.count(), 0);
+
+        windows.closeAll();
+        QVERIFY(!windows.latest());
+        QCOMPARE(last.count(), 1);
+
+        // Replaced on disk, the old one opens nothing more.
+        write(dir.filePath("folio.new"), "the next build");
+        QVERIFY(QFile::remove(dir.filePath("folio")));
+        QVERIFY(QFile::rename(dir.filePath("folio.new"), dir.filePath("folio")));
+        QVERIFY(!resident.openFor(folio, dir.path(), {}, {}));
+        QVERIFY(!windows.latest());
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    }
+
+    void instanceKeepsATestBuildsNamesApart()
+    {
+        const auto unset = envGuard("FOLIO_INSTANCE", QByteArray());
+        QVERIFY(Instance::valid());
+        QCOMPARE(Instance::busName("org.omarchy.folio"), QString("org.omarchy.folio"));
+        QCOMPARE(Instance::appId("folio-chooser"), QString("folio-chooser"));
+        const auto set = envGuard("FOLIO_INSTANCE", QByteArray("bench"));
+        QVERIFY(Instance::valid());
+        QCOMPARE(Instance::busName("org.omarchy.folio"), QString("org.omarchy.folio.bench"));
+        QCOMPARE(Instance::appId("folio-chooser"), QString("folio-chooser-bench"));
+        const auto bad = envGuard("FOLIO_INSTANCE", QByteArray("a.b"));
+        QVERIFY(!Instance::valid());
+    }
+
+    void openedAppsGetValidScopeNames()
+    {
+        const auto unset = envGuard("FOLIO_INSTANCE", QByteArray());
+        QCOMPARE(Launched::scopeName(42, "org.gimp.GIMP"), QString("app-folio-org.gimp.GIMP-42.scope"));
+        QCOMPARE(Launched::scopeName(42, "my-app é"), QString("app-folio-my\\x2dapp\\x20\\xc3\\xa9-42.scope"));
+        QCOMPARE(Launched::scopeName(42, ".app"), QString("app-folio-\\x2eapp-42.scope"));
+        // systemd takes names of up to 255 characters.
+        QVERIFY(Launched::scopeName(4194304, QString(300, QChar('-'))).size() <= 255);
     }
 
     void fileManager1NormalizesTrailingSlashesAndRoot()
