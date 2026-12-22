@@ -57,6 +57,8 @@ Backend::Backend(const QString &home, QObject *parent)
             && message() == tr("%1 isn't answering.").arg(mountName(Mounter::mountOf(path()))))
             setMessage({});
         m_listLimit.stop();
+        if (std::exchange(m_unread, false) && !m_folder.error().isEmpty())
+            showIfFile(path());
     });
     connect(&m_mounter, &Mounter::hostMounted, this, [this](const QString &url) {
         setBusy({});
@@ -376,6 +378,8 @@ void Backend::navigate(const QString &path, bool selectFirst) {
 
 bool Backend::go(const QString &path, bool record, Arrival arrival, const QString &selection) {
     const QString clean = FolderModel::isView(path) ? path : QDir::cleanPath(path);
+    const QString fresh = std::exchange(m_freshHost, {});
+    QString cachedHost;
     // The trash folder only exists once something has been trashed; the
     // spec lets anyone create it, so Trash always opens.
     if (clean == trashPath())
@@ -398,6 +402,8 @@ bool Backend::go(const QString &path, bool record, Arrival arrival, const QStrin
                 mount(host, QUrl(host).host(), false);
             return false;
         }
+        if (host != fresh)
+            cachedHost = host;
     }
     // A relative path (from a plugin) would be taken from wherever Folio
     // was started, which means nothing here.
@@ -416,6 +422,7 @@ bool Backend::go(const QString &path, bool record, Arrival arrival, const QStrin
         m_listLimit.start();
     else
         m_listLimit.stop();
+    m_unread = Mounter::remote(clean);
     if (clean == FolderModel::networkPath() && m_places)
         m_places->network()->refresh();
     if (record) {
@@ -449,6 +456,9 @@ bool Backend::go(const QString &path, bool record, Arrival arrival, const QStrin
         moveWorkingDirectory();
     emit pathChanged();
     emit placeChanged();
+    // What a host shared last time is shown at once, and asked for again.
+    if (!cachedHost.isEmpty() && m_places)
+        showHost(cachedHost);
     return true;
 }
 
@@ -484,7 +494,7 @@ void Backend::open(const QString &path) {
         return;
     }
     if (Mounter::remote(path)) {
-        lookAt(QFileInfo(path).fileName(), [path] {
+        lookAt(QFileInfo(path).fileName(), path, [path] {
             const QFileInfo info(path);
             return info.isDir() ? Found{Found::Folder, path, {}, {}}
                                 : Found{Found::File, path, FileOps::linkProblem(path), FileOps::defaultAppFor(path)};
@@ -587,6 +597,12 @@ void Backend::setPlaces(Places *places) {
     connect(places, &Places::changed, this, &Backend::rereadStarred);
 }
 
+void Backend::setFileOps(FileOps *fileOps) {
+    m_fileOps = fileOps;
+    connect(fileOps, &FileOps::openWithAsked, this, &Backend::openWith);
+    connect(fileOps, &FileOps::terminalAsked, this, &Backend::openTerminal);
+}
+
 void Backend::rereadStarred() {
     if (path() == FolderModel::starredPath())
         m_folder.reload();
@@ -641,7 +657,7 @@ void Backend::arrive(const QString &folder) {
     // A bare server lands in the matching home folder when the other
     // machine has one, which among one person's machines it usually does.
     const QString remoteHome = m_mountBare ? folder + QDir::homePath() : QString();
-    lookAt(m_mountName, [folder, remoteHome] {
+    lookAt(m_mountName, folder, [folder, remoteHome] {
         // GVfs answers a moment before its folder is there.
         for (int tries = 0; tries < 20 && !QFileInfo(Mounter::mountOf(folder)).isDir(); ++tries)
             QThread::msleep(100);
@@ -658,7 +674,43 @@ void Backend::arrive(const QString &folder) {
     });
 }
 
-void Backend::lookAt(const QString &name, std::function<Found()> look, std::function<void(const Found &)> then) {
+void Backend::showIfFile(const QString &path) {
+    lookAt(QFileInfo(path).fileName(), path, [path] {
+        const QFileInfo info(path);
+        return Found{!info.isDir() && (info.exists() || info.isSymLink()) ? Found::File : Found::Nothing, path, {}, {}};
+    }, [this](const Found &found) {
+        if (found.kind != Found::File || found.path != this->path())
+            return;
+        const QFileInfo info(found.path);
+        if (info.fileName().startsWith('.'))
+            m_folder.setShowHidden(true);
+        // In its place in the history: the file was never a folder shown.
+        m_history[m_index] = info.absolutePath();
+        go(info.absolutePath(), false, Arrival::Picked, info.fileName());
+    });
+}
+
+void Backend::openWith(const QString &path, const QString &app) {
+    lookAt(QFileInfo(path).fileName(), path, [path] { return Found{Found::File, path, FileOps::linkProblem(path), {}}; },
+           [this, app](const Found &found) {
+        const QString problem = found.problem.isEmpty() ? FileOps::openInApp(found.path, app) : found.problem;
+        if (!problem.isEmpty())
+            setMessage(problem);
+    });
+}
+
+void Backend::openTerminal(const QString &folder) {
+    lookAt(QFileInfo(folder).fileName(), folder, [folder] {
+        return Found{QFileInfo(folder).isDir() ? Found::Folder : Found::Nothing, folder, {}, {}};
+    }, [this](const Found &found) {
+        if (found.kind != Found::Folder)
+            setMessage(tr("%1 isn't a folder.").arg(found.path));
+        else if (m_fileOps)
+            m_fileOps->startTerminal(found.path);
+    });
+}
+
+void Backend::lookAt(const QString &name, const QString &path, std::function<Found()> look, std::function<void(const Found &)> then) {
     stopLooking();
     const quint64 request = ++m_look;
     m_looking = true;
@@ -678,7 +730,7 @@ void Backend::lookAt(const QString &name, std::function<Found()> look, std::func
         setMessage(tr("%1 isn't answering.").arg(name));
     });
     m_lookLimit.start();
-    watcher->setFuture(QtConcurrent::run(Mounter::pool(), std::move(look)));
+    watcher->setFuture(QtConcurrent::run(Mounter::pool({path}), std::move(look)));
 }
 
 void Backend::stopLooking() {
@@ -710,10 +762,16 @@ void Backend::showHost(const QString &url) {
         if (request != m_look || !m_looking)
             return;
         stopLooking();
-        if (network->shares().contains(url))
+        if (network->shares().contains(url)) {
+            m_freshHost = url;
             go(view, true);
+            m_freshHost.clear();
+        }
     };
-    connect(network, &Network::sharesChanged, waiting, answered);
+    connect(network, &Network::sharesListed, waiting, [answered, url](const QString &host) {
+        if (host == url)
+            answered();
+    });
     connect(network, &Network::sharesFailed, waiting, [this, answered, url, request](const QString &host, const QString &problem) {
         if (host != url)
             return;
@@ -723,6 +781,16 @@ void Backend::showHost(const QString &url) {
             setMessage(problem);
     });
     network->loadShares(url);
+}
+
+void Backend::reloadHost() {
+    const QString host = path().mid(FolderModel::networkPath().size());
+    if (!FolderModel::isNetworkView(path()) || host.isEmpty() || !m_places || m_mounter.busy())
+        return;
+    if (m_places->network()->shares().contains(host))
+        showHost(host);
+    else
+        mount(host, QUrl(host).host(), false);
 }
 
 bool Backend::connectTo(const QString &text) {
@@ -1165,7 +1233,7 @@ bool Backend::goTyped(const QString &text) {
     const bool fromRemote = Mounter::remote(path()) && !typed.startsWith('/') && !typed.startsWith('~') && !typed.contains("://");
     const QString target = QDir::cleanPath(fromRemote ? path() + '/' + typed : expandTyped(text, m_home, path()));
     if (Mounter::remote(target)) {
-        lookAt(QFileInfo(target).fileName(), [target] {
+        lookAt(QFileInfo(target).fileName(), target, [target] {
             const QFileInfo info(target);
             return Found{info.isDir() ? Found::Folder : info.exists() || info.isSymLink() ? Found::File : Found::Nothing, target, {}, {}};
         }, [this, typed](const Found &found) {

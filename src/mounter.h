@@ -3,6 +3,7 @@
 #include <QHash>
 #include <QObject>
 #include <QString>
+#include <QStringList>
 #include <QTimer>
 
 class QThreadPool;
@@ -53,16 +54,19 @@ public:
     // where its row is lit): worked out for SFTP, whose mount is named by
     // the URL alone, and known for the rest once mounted; empty otherwise.
     static QString root();
+    // Stands in for it in tests, whose servers are folders of their own.
+    static inline QString testRoot;
     // Whether `path` is on another machine (or a phone), under GVfs. Asking
     // the filesystem about one waits on that machine, which may never
     // answer, so nothing does on the window's thread.
     static bool remote(const QString &path) { return path.startsWith(root() + '/'); }
-    // Threads for asking other machines, never torn down: one stuck on a
-    // machine that went away holds up neither other work nor Folio's
-    // quitting.
-    static QThreadPool *pool();
+    // Threads for asking the machines `paths` are on: a few for each machine,
+    // so one that went away, with every thread of its own stuck on it, holds
+    // up no other. Never torn down, so they don't hold up quitting either.
+    // For the window's thread.
+    static QThreadPool *pool(const QStringList &paths);
     // The mount's own folder, for a path anywhere in it.
-    static QString mountOf(const QString &path) { return path.section('/', 0, 5); }
+    static QString mountOf(const QString &path);
     // Whether `url` names a Windows host and none of its shares, which GVfs
     // lists but gives no folder.
     static bool isHost(const QString &url);

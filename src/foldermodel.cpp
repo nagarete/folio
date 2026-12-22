@@ -104,6 +104,10 @@ QThreadPool &FolderModel::listingPool() {
     return *pool;
 }
 
+QThreadPool &FolderModel::listingPool(const QString &path) {
+    return Mounter::remote(path) ? *Mounter::pool({path}) : listingPool();
+}
+
 // Recent listings, shared by every model (the window's folder and each
 // column), so stepping back and forth or opening a column for a folder just
 // seen shows it in the same frame instead of an old or empty one. Each is
@@ -2051,7 +2055,7 @@ void FolderModel::relist() {
     });
     const QString recentXbel = path == recentPath() ? recentFile() : QString();
     const QString starredFile = path == starredPath() ? Stars::defaultFile() : QString();
-    QThreadPool &pool = path == starredPath() ? StarredList::pool() : listingPool();
+    QThreadPool &pool = path == starredPath() ? StarredList::pool() : listingPool(path);
     watcher->setFuture(QtConcurrent::run(&pool, [path, recentXbel, starredFile, showHidden, sort, foldersFirst, query, items, filter, expanded, latest, generation, locale, watch = m_remoteWatch] {
         QString error;
         const auto overtaken = [&] { return *latest != generation; };
@@ -2415,7 +2419,7 @@ void FolderModel::searchHere(quint64 generation) {
         emit loaded();
         countFolders(generation, std::exchange(m_recountAll, false));
     });
-    watcher->setFuture(QtConcurrent::run(&FolderModel::listingPool(), [path, query, showHidden, sort, foldersFirst, filter, locale, latest, generation](QPromise<QVector<Entry>> &promise) {
+    watcher->setFuture(QtConcurrent::run(&FolderModel::listingPool(path), [path, query, showHidden, sort, foldersFirst, filter, locale, latest, generation](QPromise<QVector<Entry>> &promise) {
         search(path, query, showHidden, sort, [&] { return *latest != generation; }, 1000, locale, filter,
                [&](const QVector<Entry> &found) { promise.addResult(found); }, foldersFirst);
     }));
@@ -2575,7 +2579,7 @@ void FolderModel::setExpanded(int row, bool expanded) {
         if (!m_loading)
             countFolders(generation);
     });
-    watcher->setFuture(QtConcurrent::run(&FolderModel::listingPool(), [folder, showHidden, sort, foldersFirst, filter, latest, generation, locale] {
+    watcher->setFuture(QtConcurrent::run(&FolderModel::listingPool(folder), [folder, showHidden, sort, foldersFirst, filter, latest, generation, locale] {
         QString error;
         auto items = list(folder, showHidden, sort, &error, [&] { return *latest != generation; }, locale, foldersFirst);
         const CompiledFilter compiledFilter(filter);

@@ -606,7 +606,7 @@ FocusScope {
                     visible: here.count === 0 && (!backend.folder.loading || searching) && backend.folder.error.length === 0
                     text: searching ? qsTr("Searching…")
                         : backend.folder.query || backend.folder.narrow ? qsTr("No matches")
-                        : backend.path === "network:" ? qsTr("No servers yet") : backend.path.startsWith("network:") ? qsTr("No shared folders")
+                        : backend.path === "network:" ? qsTr("No servers yet") : backend.path.startsWith("network:") ? places.network.shares[backend.path.slice(8)] ? qsTr("No shared folders") : ""
                         : plugins.views[backend.path] && plugins.views[backend.path].empty ? plugins.views[backend.path].empty : qsTr("Empty")
                 }
             }

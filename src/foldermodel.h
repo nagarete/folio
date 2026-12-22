@@ -160,6 +160,8 @@ public:
     // Listings run here, not on the global pool, so folder counts and file
     // transfers can't hold up the folder just opened.
     static QThreadPool &listingPool();
+    // The one that reads `path`: another machine's own, when it's on one.
+    static QThreadPool &listingPool(const QString &path);
 
     // Synchronous building blocks, used by the background passes and tests.
     // A listing stops, empty, as soon as `stop` returns true. Names sort

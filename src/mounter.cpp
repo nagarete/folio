@@ -1,5 +1,7 @@
 #include "mounter.h"
 
+#include <QCoreApplication>
+#include <QDeadlineTimer>
 #include <QDir>
 #include <QPointer>
 #include <QThreadPool>
@@ -118,21 +120,48 @@ Mounter::~Mounter() {
     abandon();
 }
 
+// By the mounts each asks. Never deleted: see pool().
+static QHash<QString, QThreadPool *> &allPools() {
+    static auto *const pools = new QHash<QString, QThreadPool *>;
+    return *pools;
+}
+
 bool Mounter::isHost(const QString &url) {
     const QUrl parsed(url);
     return parsed.scheme() == "smb" && !parsed.host().isEmpty() && (parsed.path().isEmpty() || parsed.path() == "/");
 }
 
 QString Mounter::root() {
-    return QStringLiteral("/run/user/%1/gvfs").arg(getuid());
+    return testRoot.isEmpty() ? QStringLiteral("/run/user/%1/gvfs").arg(getuid()) : testRoot;
 }
 
-QThreadPool *Mounter::pool() {
-    static QThreadPool *const threads = [] {
-        auto *made = new QThreadPool;
-        made->setMaxThreadCount(8);
-        return made;
+QString Mounter::mountOf(const QString &path) {
+    const QString under = root() + '/';
+    return path.startsWith(under) ? under + path.mid(under.size()).section('/', 0, 0) : path.section('/', 0, 5);
+}
+
+QThreadPool *Mounter::pool(const QStringList &paths) {
+    // What answers while Folio quits is waited for a moment, not cut off.
+    [[maybe_unused]] static const bool waited = [] {
+        qAddPostRoutine([] {
+            const QDeadlineTimer limit(500);
+            for (QThreadPool *threads : std::as_const(allPools()))
+                threads->waitForDone(limit);
+        });
+        return true;
     }();
+    // What's between two machines waits on either, so it's apart from what
+    // only asks one.
+    QStringList mounts;
+    for (const QString &path : paths)
+        if (const QString mount = mountOf(path); remote(path) && !mounts.contains(mount))
+            mounts << mount;
+    mounts.sort();
+    QThreadPool *&threads = allPools()[mounts.join('\n')];
+    if (!threads) {
+        threads = new QThreadPool;
+        threads->setMaxThreadCount(8);
+    }
     return threads;
 }
 
@@ -144,7 +173,7 @@ QHash<QString, QString> &Mounter::known() {
 QString Mounter::folderFor(const QString &url) {
     const QUrl parsed(url);
     if (parsed.scheme() != "sftp" || parsed.host().isEmpty())
-        return known().value(url).section('/', 0, 5);
+        return mountOf(known().value(url));
     // GVfs keeps a mount's parts sorted by key: host, port, user.
     return root() + "/sftp:host=" + parsed.host() + (parsed.port() < 0 ? QString() : ",port=" + QString::number(parsed.port()))
            + (parsed.userName().isEmpty() ? QString() : ",user=" + parsed.userName());

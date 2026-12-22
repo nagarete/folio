@@ -65,7 +65,7 @@ public:
     // read again when a star changes, or a drive or phone comes or goes.
     void rereadStarred();
     // Opening an archive extracts it beside itself, as this window's work.
-    void setFileOps(FileOps *fileOps) { m_fileOps = fileOps; }
+    void setFileOps(FileOps *fileOps);
 
     FolderModel *folder() { return &m_folder; }
     // The order each folder was last put in, kept in Folio's settings: a
@@ -100,6 +100,9 @@ public:
     // The Network view's field: connects to a server's address. False when
     // the text isn't one, which is said in the window.
     Q_INVOKABLE bool connectTo(const QString &text);
+    // Asks the Windows host shown for its shares again, connecting to it
+    // first if that failed the last time.
+    Q_INVOKABLE void reloadHost();
     bool previewing() const { return m_preview.state() != QProcess::NotRunning; }
 
     Q_INVOKABLE void navigate(const QString &path, bool selectFirst = true);
@@ -233,16 +236,23 @@ private:
         // The app a file opens in.
         QString app;
     };
-    // Runs `look` off the window's thread, for a path on another machine
+    // Runs `look` off the window's thread, for `path` on another machine,
     // called `name`, and hands what it found to `then`: unless it took too
     // long, which is said, or the pane has gone elsewhere by then.
-    void lookAt(const QString &name, std::function<Found()> look, std::function<void(const Found &)> then);
+    void lookAt(const QString &name, const QString &path, std::function<Found()> look, std::function<void(const Found &)> then);
     void stopLooking();
     // Opens a file that's known to be one, in its app, or in the one given,
     // looked up already for a file on another machine.
     void openFile(const QString &path, const QString &app = {});
     // Shows what a connected Windows host shares.
     void showHost(const QString &url);
+    // Opens a file on another machine in an app picked for it, or a terminal
+    // in a folder there, once the machine has said it's there.
+    void openWith(const QString &path, const QString &app);
+    void openTerminal(const QString &folder);
+    // The folder on another machine just gone to couldn't be read. One asked
+    // for by a file's path (on the command line, say) shows the file instead.
+    void showIfFile(const QString &path);
     // Goes to `folder` on a mount: a bare server's to the folder at home's
     // path on it when there is one, a file's to its folder, selected.
     void arrive(const QString &folder);
@@ -290,6 +300,10 @@ private:
     // A folder on another machine that's still being read after this long
     // is said to be.
     QTimer m_listLimit;
+    // Whether the folder gone to on another machine hasn't been read yet.
+    bool m_unread = false;
+    // The host whose shares were just read, to go to them.
+    QString m_freshHost;
     bool m_mountBare = false;
     // The plugin actions running, each with its busy text, oldest first.
     QList<std::pair<int, QString>> m_runs;

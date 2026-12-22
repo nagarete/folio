@@ -322,7 +322,7 @@ FocusScope {
     Shortcut { sequence: "Ctrl+S"; enabled: pane.viewKeys; onActivated: pane.stepSort(1) }
     Shortcut { sequence: "Ctrl+Shift+S"; enabled: pane.viewKeys; onActivated: pane.stepSort(-1) }
     Shortcut { sequence: "Ctrl+Alt+S"; enabled: pane.viewKeys; onActivated: pane.toggleFoldersFirst() }
-    Shortcut { sequences: ["F5", "Refresh"]; enabled: pane.viewKeys; onActivated: { if (pane.inHost) places.network.loadShares(backend.path.slice(8)); else backend.folder.reload(); if (places.network) places.network.refresh(); places.refresh(); plugins.refresh() } }
+    Shortcut { sequences: ["F5", "Refresh"]; enabled: pane.viewKeys; onActivated: { if (pane.inHost) backend.reloadHost(); else backend.folder.reload(); if (places.network) places.network.refresh(); places.refresh(); plugins.refresh() } }
     // A letter or a digit typed over the files narrows the folder to the
     // items whose names have what's typed (see PathBar.narrowBy). Whatever
     // the view leaves (it takes the arrows and paging) comes up to here.
@@ -864,7 +864,7 @@ FocusScope {
                 text: searching ? qsTr("Searching…")
                     : backend.folder.query || backend.folder.narrow
                       ? qsTr("Nothing matches “%1”").arg(backend.folder.query || backend.folder.narrow)
-                    : pane.inNetwork ? qsTr("No servers yet") : pane.inHost ? qsTr("No shared folders")
+                    : pane.inNetwork ? qsTr("No servers yet") : pane.inHost ? places.network.shares[backend.path.slice(8)] ? qsTr("No shared folders") : ""
                     : plugins.views[backend.path] && plugins.views[backend.path].empty
                       ? plugins.views[backend.path].empty : qsTr("This folder is empty")
                 color: theme.secondaryForeground

@@ -6,6 +6,7 @@
 #include <QString>
 #include <QVariantList>
 #include <QVariantMap>
+#include <functional>
 
 #include "networkmounts.h"
 
@@ -57,6 +58,8 @@ public:
 signals:
     void changed();
     void sharesChanged();
+    // What the Windows host at `uri` shares was read.
+    void sharesListed(const QString &uri);
     void failed(const QString &message);
     // What the Windows host at `uri` shares couldn't be read, and why.
     void sharesFailed(const QString &uri, const QString &message);
@@ -70,7 +73,9 @@ private:
         QString name;
     };
     void read();
-    void write();
+    // Changes the servers used before in the file as it's now: another Folio
+    // (a file chooser's is its own) may have added to it since it was read.
+    void change(const std::function<void()> &edit);
     void mountsChanged();
     void unmounted(quint64 request, const QString &uri, const QString &error);
     void listed(quint64 request, const QString &uri, const QList<NetworkMounts::Share> &shares, const QString &error);

@@ -174,6 +174,37 @@ private slots:
         // One that includes itself is read, not read forever.
         write(dir.filePath("loop"), "Host studio\nInclude loop\n");
         QCOMPARE(Network::sshHosts(dir.filePath("loop")), QStringList({"studio"}));
+        // A comment can follow the names, and what a file in a folder of its
+        // own includes is found from ~/.ssh, as OpenSSH finds it.
+        write(dir.filePath("comments"), "Host foo # my box\nHost bar#1 \"#quoted\"\nInclude more/nested # work's\n");
+        write(dir.filePath("more/nested"), "Include more/extra\n");
+        QCOMPARE(Network::sshHosts(dir.filePath("comments")), QStringList({"foo", "attic", "bar#1", "#quoted"}));
+    }
+
+    void networkKeepsWhatAnotherFolioAdded()
+    {
+        // A file chooser's Folio is a process of its own, with the same list.
+        QTemporaryDir dir;
+        const QString file = dir.filePath("folio/servers.json");
+        const auto addresses = [](const Network &network) {
+            QStringList uris;
+            for (const QVariant &item : network.servers())
+                uris << item.toMap().value("path").toString();
+            return uris;
+        };
+        Network one(file, dir.filePath("ssh")), other(file, dir.filePath("ssh"));
+        one.remember("sftp://studio/");
+        other.remember("sftp://attic/");
+        QCOMPARE(addresses(other), QStringList({"sftp://attic/", "sftp://studio/"}));
+        one.forget("sftp://studio/");
+        QCOMPARE(addresses(one), QStringList({"sftp://attic/"}));
+        // The other shows it once its Network view is opened again.
+        other.refresh();
+        QCOMPARE(addresses(other), QStringList({"sftp://attic/"}));
+        // A list that can't be read isn't taken for an empty one.
+        write(file, "{");
+        one.remember("sftp://studio/");
+        QCOMPARE(addresses(one), QStringList({"sftp://studio/", "sftp://attic/"}));
     }
 
     void networkListsServersOnce()
@@ -303,6 +334,33 @@ private slots:
         backend.stopConnecting();
         emit mounts->listed(mounts->requests.last(), "smb://attic/", {{"old", "smb://attic/old"}}, {});
         QCOMPARE(backend.path(), QString("network:"));
+        // Another pane's host answering first is no answer about this one's.
+        emit backend.mounter()->hostMounted("smb://cellar/");
+        const quint64 cellar = mounts->requests.last();
+        places.network()->loadShares("smb://attic/");
+        emit mounts->listed(mounts->requests.last(), "smb://attic/", {{"old", "smb://attic/old"}}, {});
+        QVERIFY(backend.connecting());
+        emit mounts->listed(cellar, "smb://cellar/", {{"wine", "smb://cellar/wine"}}, {});
+        QCOMPARE(backend.path(), QString("network:smb://cellar/"));
+
+        // Gone back to, what a host shared last time shows at once and is
+        // asked for again; so does F5, which says when it couldn't be.
+        backend.goUp();
+        const int asked = mounts->calls.size();
+        backend.back();
+        QCOMPARE(backend.path(), QString("network:smb://cellar/"));
+        QCOMPARE(mounts->calls.size(), asked + 1);
+        emit mounts->listed(mounts->requests.last(), "smb://cellar/", {}, {});
+        QCOMPARE(backend.path(), QString("network:smb://cellar/"));
+        QVERIFY(places.network()->shares().value("smb://cellar/").toList().isEmpty());
+        QCOMPARE(mounts->calls.size(), asked + 1);
+        backend.reloadHost();
+        QCOMPARE(mounts->calls.size(), asked + 2);
+        emit mounts->listed(mounts->requests.last(), "smb://cellar/", {}, "it didn't answer");
+        QCOMPARE(backend.message(), QString("Couldn't list the folders on cellar: it didn't answer"));
+        QVERIFY(!backend.connecting());
+        // Not taken for known any more, it's connected to the next time.
+        QVERIFY(!places.network()->shares().contains("smb://cellar/"));
         QVERIFY(!Mounter::isHost("smb://nas/media"));
         QVERIFY(!Mounter::isHost("sftp://nas/"));
     }

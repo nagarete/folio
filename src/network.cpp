@@ -6,6 +6,7 @@
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QJsonObject>
+#include <QLockFile>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QUrl>
@@ -25,7 +26,9 @@ bool same(const QString &a, const QString &b) {
     return bare(a) == bare(b);
 }
 
-void readHosts(const QString &file, int depth, QStringList &hosts) {
+// `base` is ~/.ssh, which OpenSSH takes what an Include names from, wherever
+// the file saying it is.
+void readHosts(const QString &file, const QDir &base, int depth, QStringList &hosts) {
     QFile config(file);
     if (depth > 4 || !config.open(QIODevice::ReadOnly))
         return;
@@ -45,6 +48,9 @@ void readHosts(const QString &file, int depth, QStringList &hosts) {
         QStringList words;
         for (auto it = word.globalMatch(line); it.hasNext();) {
             const auto match = it.next();
+            // The rest is a comment.
+            if (match.captured(2).startsWith('#'))
+                break;
             words << (match.hasCaptured(2) ? match.captured(2) : match.captured(1));
         }
         const QString key = words.isEmpty() ? QString() : words.takeFirst().toLower();
@@ -61,10 +67,10 @@ void readHosts(const QString &file, int depth, QStringList &hosts) {
             for (QString pattern : std::as_const(words)) {
                 if (pattern.startsWith("~/"))
                     pattern = QDir::homePath() + pattern.mid(1);
-                const QFileInfo at(QDir(QFileInfo(file).absolutePath()), pattern);
+                const QFileInfo at(base, pattern);
                 const QDir folder = at.dir();
                 for (const QString &name : folder.entryList({at.fileName()}, QDir::Files | QDir::Hidden, QDir::Name))
-                    readHosts(folder.filePath(name), depth + 1, hosts);
+                    readHosts(folder.filePath(name), base, depth + 1, hosts);
             }
         }
     }
@@ -89,7 +95,7 @@ void Network::watch(NetworkMounts *mounts) {
 
 QStringList Network::sshHosts(const QString &file) {
     QStringList hosts;
-    readHosts(file, 0, hosts);
+    readHosts(file, QFileInfo(file).absoluteDir(), 0, hosts);
     return hosts;
 }
 
@@ -138,34 +144,31 @@ QVariantMap Network::server(const QString &uri) const {
 }
 
 void Network::refresh() {
-    const QStringList hosts = sshHosts(m_sshConfig);
-    if (hosts == m_sshHosts)
-        return;
-    m_sshHosts = hosts;
+    m_sshHosts = sshHosts(m_sshConfig);
+    read();
     emit changed();
 }
 
 void Network::remember(const QString &uri) {
-    // The name GVfs gave it, if it's mounted by now, says the most.
-    QString name;
-    for (const NetworkMounts::Mount &mount : std::as_const(m_mounts))
-        if (same(mount.uri, uri))
-            name = mount.name;
-    for (const Known &k : std::as_const(m_known))
-        if (name.isEmpty() && same(k.uri, uri))
-            name = k.name;
-    m_known.removeIf([&](const Known &k) { return same(k.uri, uri); });
-    m_known.prepend({uri, name});
-    if (m_known.size() > remembered)
-        m_known.resize(remembered);
-    write();
+    change([&] {
+        // The name GVfs gave it, if it's mounted by now, says the most.
+        QString name;
+        for (const NetworkMounts::Mount &mount : std::as_const(m_mounts))
+            if (same(mount.uri, uri))
+                name = mount.name;
+        for (const Known &k : std::as_const(m_known))
+            if (name.isEmpty() && same(k.uri, uri))
+                name = k.name;
+        m_known.removeIf([&](const Known &k) { return same(k.uri, uri); });
+        m_known.prepend({uri, name});
+        if (m_known.size() > remembered)
+            m_known.resize(remembered);
+    });
     emit changed();
 }
 
 void Network::forget(const QString &uri) {
-    if (m_known.removeIf([&](const Known &k) { return same(k.uri, uri); }) == 0)
-        return;
-    write();
+    change([&] { m_known.removeIf([&](const Known &k) { return same(k.uri, uri); }); });
     emit changed();
 }
 
@@ -173,15 +176,28 @@ void Network::read() {
     QFile file(m_file);
     if (!file.open(QIODevice::ReadOnly))
         return;
-    for (const QJsonValue &value : QJsonDocument::fromJson(file.readAll()).array()) {
+    const QJsonDocument document = QJsonDocument::fromJson(file.readAll());
+    // One that can't be understood leaves the list as it was.
+    if (!document.isArray())
+        return;
+    m_known.clear();
+    for (const QJsonValue &value : document.array()) {
         const QString uri = value["uri"].toString();
         if (NetworkMounts::isServer(uri) && m_known.size() < remembered)
             m_known << Known{uri, value["name"].toString()};
     }
 }
 
-void Network::write() {
+void Network::change(const std::function<void()> &edit) {
     QDir().mkpath(QFileInfo(m_file).absolutePath());
+    QLockFile lock(m_file + QStringLiteral(".lock"));
+    const bool locked = lock.tryLock(1000);
+    read();
+    edit();
+    if (!locked) {
+        emit failed(tr("Couldn't save the servers to %1.").arg(m_file));
+        return;
+    }
     QJsonArray array;
     for (const Known &k : std::as_const(m_known))
         array << QJsonObject{{"uri", k.uri}, {"name", k.name}};
@@ -193,15 +209,18 @@ void Network::write() {
 void Network::mountsChanged() {
     m_mounts = m_monitor->mounts();
     // Named now by GVfs, those listed keep that name once disconnected.
-    bool renamed = false;
-    for (Known &k : m_known)
-        for (const NetworkMounts::Mount &mount : std::as_const(m_mounts))
-            if (same(k.uri, mount.uri) && !mount.name.isEmpty() && k.name != mount.name) {
-                k.name = mount.name;
-                renamed = true;
-            }
-    if (renamed)
-        write();
+    const auto rename = [this] {
+        bool renamed = false;
+        for (Known &k : m_known)
+            for (const NetworkMounts::Mount &mount : std::as_const(m_mounts))
+                if (same(k.uri, mount.uri) && !mount.name.isEmpty() && k.name != mount.name) {
+                    k.name = mount.name;
+                    renamed = true;
+                }
+        return renamed;
+    };
+    if (rename())
+        change(rename);
     emit changed();
 }
 
@@ -248,6 +267,10 @@ void Network::listed(quint64 request, const QString &uri, const QList<NetworkMou
         return;
     m_listing.remove(uri);
     if (!error.isEmpty()) {
+        // What it shared before may be gone: asked for again, it's connected
+        // to again first.
+        if (m_shares.remove(uri))
+            emit sharesChanged();
         emit sharesFailed(uri, tr("Couldn't list the folders on %1: %2").arg(nameFor(uri), error));
         return;
     }
@@ -261,6 +284,7 @@ void Network::listed(quint64 request, const QString &uri, const QList<NetworkMou
     });
     m_shares.insert(uri, items);
     emit sharesChanged();
+    emit sharesListed(uri);
 }
 
 QString Network::nameAt(const QString &folder) const {
