@@ -61,6 +61,17 @@ Two things it leaves out. Some apps add their own choices to a dialog (an encodi
 
 Files is C++ and Qt Quick. `bin/build` compiles it into `build/folio`, and `bin/test` runs the tests. Omarchy installs it from [omarchy-pkgs](https://github.com/omacom/omarchy-pkgs).
 
+## Install this fork on a new machine
+
+On Omarchy, clone the `daily` branch and run the setup script:
+
+```sh
+git clone -b daily https://github.com/nagarete/folio.git ~/prog/oss/folio-daily
+~/prog/oss/folio-daily/bin/install-local
+```
+
+It installs the packages the build needs (and asks before running `sudo`), builds Folio into `~/.local/bin/folio`, and makes that build the one the app launcher, Show in folder, file dialogs, folders, the dock and Super+Shift+F open. Run it again to update. `--dry-run` prints what it would change, and `--dir PATH` uses a checkout somewhere else. Files it edits are first copied to `~/.local/state/folio-install-backups/`.
+
 ## License
 
 Files is released under the [MIT License](LICENSE).
