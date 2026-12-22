@@ -5521,7 +5521,7 @@ private slots:
         const auto restore = dataHomeAt(data.path());
         const QString trash = data.filePath("Trash/files");
         Places places(home.path());
-        QCOMPARE(places.views().last().toMap().value("path").toString(), trash);
+        QCOMPARE(places.places().last().toMap().value("path").toString(), trash);
         Backend backend(home.path());
         backend.navigate(trash);
         QCOMPARE(backend.path(), trash);

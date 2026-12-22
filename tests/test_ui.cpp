@@ -1782,7 +1782,7 @@ private slots:
         }))");
         const QJSValue backend = engine.evaluate("({ path: '/home/x', details: {}, folder: { showHidden: false } })");
         const QJSValue plugins = engine.evaluate("({ actionsFor: () => [] })");
-        const QJSValue places = engine.evaluate("({ isPinned: () => false, hiddenFromHome: () => false })");
+        const QJSValue places = engine.evaluate("({ isPinned: () => false })");
         engine.rootContext()->setContextProperty("fileOps", QVariant::fromValue(fileOps));
         engine.rootContext()->setContextProperty("backend", QVariant::fromValue(backend));
         engine.rootContext()->setContextProperty("plugins", QVariant::fromValue(plugins));
@@ -4538,7 +4538,6 @@ private slots:
                 }
                 property var places: QtObject {
                     function isPinned() { return false }
-                    function hiddenFromHome() { return false }
                 }
                 FileMenu { id: menu }
                 function inspect(target, folder, details) {
@@ -8387,10 +8386,14 @@ private slots:
                        && it->metaObject()->indexOfProperty("keyed") >= 0;
             });
         };
-        QQuickItem *docsRow = sidebarRowNamed("Documents");
-        QQuickItem *dlRow = sidebarRowNamed("Downloads");
-        QQuickItem *workRow = sidebarRowNamed("Work");
-        QVERIFY(docsRow && dlRow && workRow);
+        for (const char *name : {"Documents", "Downloads", "Work"})
+            QCOMPARE(f.places.pin(home.filePath(name)), QString());
+        QQuickItem *docsRow = nullptr;
+        QQuickItem *dlRow = nullptr;
+        QQuickItem *workRow = nullptr;
+        QTRY_VERIFY((docsRow = sidebarRowNamed("Documents")) != nullptr
+                    && (dlRow = sidebarRowNamed("Downloads")) != nullptr
+                    && (workRow = sidebarRowNamed("Work")) != nullptr);
 
         QTest::keyClick(f.window, Qt::Key_Tab);
         QTRY_VERIFY(f.sidebar->hasActiveFocus());
@@ -8412,6 +8415,7 @@ private slots:
         f.places.pin(pinDir);
         QQuickItem *pinRow = nullptr;
         QTRY_VERIFY((pinRow = sidebarRowNamed("gamma")) != nullptr);
+        QTRY_VERIFY(pinRow->y() > 0); // laid out
         QQuickItem *dismissBtn = findChildProp(pinRow, "glyph", QStringLiteral("close"));
         QVERIFY(dismissBtn);
         const QPoint dismissPt = dismissBtn->mapToScene(QPointF(dismissBtn->width() / 2, dismissBtn->height() / 2)).toPoint();
