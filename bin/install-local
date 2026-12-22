@@ -1,0 +1,317 @@
+#!/bin/bash
+# Build this fork of Folio and make it the file manager on an Omarchy machine.
+# Safe to run again: it updates the build and changes only what differs.
+set -euo pipefail
+
+usage() {
+  cat <<USAGE
+usage: install-local [--dry-run] [--dir PATH]
+
+  --dry-run   Print what would change, and change nothing
+  --dir PATH  Where the fork is cloned (default: ~/prog/oss/folio-daily)
+USAGE
+}
+
+repo=https://github.com/nagarete/folio.git
+branch=daily
+
+# The folio package is here for what a build in ~/.local/bin doesn't bring:
+# the portal definition, the icon and the bundled plugins under /usr/share.
+packages=(
+  base-devel cmake git jq
+  qt6-base qt6-declarative qt6-imageformats qt6-multimedia qt6-svg qt6-wayland
+  glib2 fontconfig wayland zlib libarchive hicolor-icon-theme
+  xdg-utils xdg-desktop-portal-gtk folio
+)
+
+say() { printf '%-9s %s\n' "$1" "$2"; }
+ok() { say ok "$*"; }
+todo() {
+  changes=$((changes + 1))
+  if ((dry_run)); then say would "$*"; else say change "$*"; fi
+}
+skip() { say skipped "$*"; }
+die() {
+  echo "install-local: $*" >&2
+  exit 1
+}
+
+# Copies a file aside before it is edited.
+backup() {
+  [[ -e $1 ]] || return 0
+  mkdir -p "$backup_dir"
+  cp -- "$1" "$backup_dir/"
+  say backup "$backup_dir/${1##*/}"
+}
+
+install_packages() {
+  local missing
+  mapfile -t missing < <(pacman -T "${packages[@]}" || true)
+  if ((${#missing[@]} == 0)); then
+    ok "packages are installed"
+    return
+  fi
+
+  todo "install packages: sudo pacman -S --needed ${missing[*]}"
+  ((dry_run)) && return
+  [[ -t 0 ]] || die "run that pacman command, then run this again"
+  local answer
+  read -rp "Run it now? [y/N] " answer
+  [[ $answer == [yY]* ]] || die "the build needs those packages"
+  sudo pacman -S --needed "${missing[@]}"
+}
+
+update_source() {
+  if [[ ! -e $dir ]]; then
+    todo "clone $repo (branch $branch) to $dir"
+    ((dry_run)) || git clone --branch "$branch" "$repo" "$dir"
+    return
+  fi
+
+  git -C "$dir" rev-parse --git-dir >/dev/null 2>&1 || die "$dir is not a git checkout"
+  local origin current head remote
+  origin=$(git -C "$dir" remote get-url origin)
+  [[ $origin == *nagarete/folio* ]] || die "$dir has origin $origin, not the fork"
+  current=$(git -C "$dir" branch --show-current)
+  [[ $current == "$branch" ]] || die "$dir is on '$current', not $branch. Switch it, or pass --dir"
+
+  # ls-remote writes nothing, so --dry-run can ask too.
+  head=$(git -C "$dir" rev-parse HEAD)
+  remote=$(git -C "$dir" ls-remote origin "refs/heads/$branch" | cut -f1)
+  [[ -n $remote ]] || die "could not read $branch from $origin"
+  # A checkout ahead of the fork has commits of its own, and is built as it is.
+  if [[ $head == "$remote" ]] || git -C "$dir" merge-base --is-ancestor "$remote" HEAD 2>/dev/null; then
+    ok "$dir has the latest $branch (${head:0:7})"
+    return
+  fi
+
+  todo "update $dir from ${head:0:7} to ${remote:0:7}"
+  source_behind=1
+  ((dry_run)) && return
+  git -C "$dir" fetch origin "$branch"
+  git -C "$dir" merge --ff-only FETCH_HEAD
+}
+
+build_and_install() {
+  local built=$dir/build/folio target=$HOME/.local/bin/folio
+  if ((dry_run)); then
+    if ((!source_behind)) && [[ -f $built ]] && cmp -s "$built" "$target"; then
+      ok "$target matches $built"
+    else
+      todo "build in $dir and install to $target"
+    fi
+    return
+  fi
+
+  "$dir/bin/build"
+  if cmp -s "$built" "$target"; then
+    ok "$target matches the build"
+    return
+  fi
+  todo "install $target (a running Folio keeps the old one until it is closed)"
+  install -Dm755 "$built" "$target"
+}
+
+# Writes a file, if it doesn't already hold this. Not fed by a pipe: the
+# subshell would lose the count of changes.
+put() {
+  local target=$1 body=$2
+  if [[ -f $target && $(<"$target") == "$body" ]]; then
+    ok "$target"
+    return
+  fi
+  todo "write $target"
+  ((dry_run)) && return
+  backup "$target"
+  mkdir -p "${target%/*}"
+  printf '%s\n' "$body" >"$target"
+}
+
+# A desktop or D-Bus file from share/, with Exec pointing at our build.
+local_exec() {
+  sed -E "s#^Exec=(/usr/bin/)?folio( |\$)#Exec=$HOME/.local/bin/folio\2#" "$1"
+}
+
+install_launchers() {
+  # A dry run before the first clone reads the checkout this script is in.
+  local share=$dir/share
+  [[ -d $share ]] || share=$root/share
+
+  local name
+  for name in folio.desktop folio-chooser.desktop; do
+    put "$data/applications/$name" "$(local_exec "$share/$name")"
+  done
+
+  local services=$data/dbus-1/services
+  name=org.freedesktop.impl.portal.desktop.folio.service
+  put "$services/$name" "$(local_exec "$share/$name")"
+
+  # Upstream renamed the FileManager1 service, so take whichever name the
+  # source has, and drop our copy under the other one.
+  local new=org.omarchy.folio.FileManager1.service old=org.freedesktop.FileManager1.service other
+  if [[ -f $share/$new ]]; then
+    name=$new other=$old
+  else
+    name=$old other=$new
+  fi
+  [[ -f $share/$name ]] || die "no FileManager1 service in $share"
+  put "$services/$name" "$(local_exec "$share/$name")"
+  if [[ -f $services/$other ]] && grep -qF "Exec=$HOME/.local/bin/folio" "$services/$other"; then
+    todo "remove $services/$other, replaced by $name"
+    ((dry_run)) || rm -- "$services/$other"
+  fi
+}
+
+set_portal() {
+  local conf=$config/xdg-desktop-portal/hyprland-portals.conf
+  local key=org.freedesktop.impl.portal.FileChooser
+  if [[ -f $conf ]] && grep -qxF "$key=folio;gtk" "$conf"; then
+    ok "file dialogs use folio, then gtk"
+    return
+  fi
+
+  todo "set $key=folio;gtk in $conf"
+  portal_changed=1
+  ((dry_run)) && return
+  backup "$conf"
+
+  # A user file replaces the system one whole, so a new one starts from it.
+  local seed=$conf
+  [[ -f $seed ]] || seed=/usr/share/xdg-desktop-portal/hyprland-portals.conf
+  [[ -f $seed ]] || seed=/dev/null
+  local body
+  body=$(awk -v key="$key" -v line="$key=folio;gtk" '
+    index($0, key "=") == 1 { if (!done) print line; done = 1; next }
+    { lines[++n] = $0; print }
+    $0 == "[preferred]" && !done { print line; done = 1 }
+    END {
+      if (!done) { print "[preferred]"; print line }
+    }
+  ' "$seed")
+  mkdir -p "${conf%/*}"
+  printf '%s\n' "$body" >"$conf"
+}
+
+set_default_app() {
+  if ! command -v xdg-mime >/dev/null; then
+    skip "xdg-mime is not installed yet"
+    return
+  fi
+  # An entry in the user's own list, not one inherited from the system.
+  if grep -qsE '^inode/directory=folio\.desktop;?$' "$config/mimeapps.list"; then
+    ok "folders open in folio"
+    return
+  fi
+  todo "xdg-mime default folio.desktop inode/directory"
+  ((dry_run)) && return
+  backup "$config/mimeapps.list"
+  mkdir -p "$config"
+  xdg-mime default folio.desktop inode/directory
+}
+
+# Whether the last binding of a key in bindings.lua runs our build.
+bound() {
+  local keys=${2//+/\\+} line
+  line=$(grep -E "^[[:space:]]*(o\.bind|o\.rebind|hl\.bind|hl\.unbind)\([[:space:]]*\"$keys\"" "$1" | tail -n1)
+  [[ $line == *'/.local/bin/folio'* ]]
+}
+
+set_bindings() {
+  local file=$HOME/.config/hypr/bindings.lua
+  if [[ ! -f $file ]]; then
+    skip "no $file, so no key bindings (is this Omarchy?)"
+    return
+  fi
+
+  local lines=()
+  bound "$file" "SUPER + SHIFT + F" ||
+    lines+=('o.rebind("SUPER + SHIFT + F", "File manager", "setsid uwsm-app -- " .. os.getenv("HOME") .. "/.local/bin/folio")')
+  bound "$file" "SUPER + ALT + SHIFT + F" ||
+    lines+=('o.rebind("SUPER + ALT + SHIFT + F", "File manager (cwd)", "setsid uwsm-app -- " .. os.getenv("HOME") .. "/.local/bin/folio \"$(omarchy-cmd-terminal-cwd)\"")')
+  if ((${#lines[@]} == 0)); then
+    ok "Super+Shift+F and Super+Alt+Shift+F open $HOME/.local/bin/folio"
+    return
+  fi
+
+  todo "add ${#lines[@]} binding(s) to $file"
+  ((dry_run)) && return
+  backup "$file"
+  # Appending writes through a link into dotfiles, and leaves it a link.
+  printf '\n-- Own Folio build (%s branch of nagarete/folio).\n' "$branch" >>"$file"
+  printf '%s\n' "${lines[@]}" >>"$file"
+  hypr_changed=1
+}
+
+set_dock() {
+  if ! command -v omarchy >/dev/null; then
+    skip "no omarchy command, so no dock entry"
+    return
+  fi
+  local pinned
+  pinned=$(omarchy dock pinned)
+  if grep -qx folio <<<"$pinned"; then
+    ok "folio is in the dock"
+    return
+  fi
+  todo "omarchy dock pin folio"
+  ((dry_run)) && return
+  backup "$HOME/.config/omarchy/shell.json"
+  omarchy dock pin folio
+}
+
+main() {
+  dry_run=0 changes=0 source_behind=0 portal_changed=0 hypr_changed=0
+  dir=$HOME/prog/oss/folio-daily
+  while (($#)); do
+    case $1 in
+      --dry-run) dry_run=1 ;;
+      --dir)
+        (($# > 1)) || die "--dir takes a path"
+        dir=$2
+        shift
+        ;;
+      -h | --help)
+        usage
+        return
+        ;;
+      *)
+        usage >&2
+        return 1
+        ;;
+    esac
+    shift
+  done
+  ((EUID != 0)) || die "run it as yourself, not as root"
+
+  root=$(cd "$(dirname "$0")/.." && pwd)
+  data=${XDG_DATA_HOME:-$HOME/.local/share}
+  config=${XDG_CONFIG_HOME:-$HOME/.config}
+  backup_dir=${XDG_STATE_HOME:-$HOME/.local/state}/folio-install-backups/$(date +%Y%m%d-%H%M%S)
+
+  install_packages
+  update_source
+  build_and_install
+  install_launchers
+  set_portal
+  set_default_app
+  set_bindings
+  set_dock
+
+  echo
+  if ((changes == 0)); then
+    echo "Everything is already set up."
+  elif ((dry_run)); then
+    echo "$changes change(s) to make. Nothing was changed."
+  else
+    echo "Done, $changes change(s)."
+    if ((portal_changed)); then
+      echo "For file dialogs now: systemctl --user restart xdg-desktop-portal"
+    fi
+    if ((hypr_changed)); then
+      echo "Check the bindings: hyprctl configerrors"
+    fi
+  fi
+}
+
+# All on one line, so updating this file while it runs can't change what runs.
+main "$@"; exit
