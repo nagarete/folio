@@ -1,10 +1,11 @@
 import QtQuick
+import Folio 1.0
 
 // The right-click menu. On an item: Open, Open With (each app that can, and
 // any other that takes a file or a folder), Preview, Rename, Duplicate,
 // Copy, Cut, Paste Into, Copy Path, Compress, Extract (for archives), Make
 // Executable (for one's own files), Burn (for disk images), plugins' own
-// actions for it, Share (whatever plugins offer for it), Pin, Terminal,
+// actions for it, Share (whatever plugins offer for it), Star, Pin, Terminal,
 // Properties, Trash. On empty space: Undo, Paste, New Folder, Copy Path,
 // Terminal, the folder's Properties, hidden files. In the trash: Restore,
 // Empty Trash and Delete…, without the entries that change files or
@@ -24,6 +25,7 @@ FolioMenu {
     signal deleteRequested(var paths)
     signal emptyTrashRequested()
     signal pinRequested(string path)
+    signal starRequested(var paths)
     // A file, and its type (empty when the menu didn't read one), to open
     // in an app other than those that say they can.
     signal openWithRequested(string path, string mime)
@@ -163,6 +165,12 @@ FolioMenu {
         text: qsTr("Preview")
         keys: "Space"
         onTriggered: backend.togglePreview(fileMenu.target.path)
+    }
+    FolioMenuItem {
+        shown: !fileMenu.trashView && fileMenu.forItem && fileMenu.forFiles
+        text: Stars.revision >= 0 && Stars.hasAll(fileMenu.paths) ? qsTr("Unstar") : qsTr("Star")
+        keys: "Ctrl+D"
+        onTriggered: fileMenu.starRequested(fileMenu.paths)
     }
     FolioMenuItem {
         shown: fileMenu.forFolder

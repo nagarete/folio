@@ -207,7 +207,7 @@ private slots:
         QVERIFY(QString::fromUtf8(g_mount_operation_get_domain(operation)).isEmpty());
     }
 
-    void placesLeadWithHomeRecentsAndTrash()
+    void placesLeadWithFoliosOwn()
     {
         // Home is one row, however many folders are in it, whatever an
         // older Folio left in its list of folders hidden from Home.
@@ -223,7 +223,7 @@ private slots:
             QStringList icons;
             for (const QVariant &place : places.places())
                 icons << place.toMap().value("icon").toString();
-            QCOMPARE(icons, QStringList({"home", "recent", "trash"}));
+            QCOMPARE(icons, QStringList({"home", "recent", "star", "trash"}));
             QCOMPARE(places.places().first().toMap().value("path").toString(), home.path());
             QVERIFY(places.pinned().isEmpty());
         }
@@ -678,6 +678,75 @@ private slots:
         QCOMPARE(Mounter::folderFor("sftp://studio.example.ts.net/"), Mounter::root() + "/sftp:host=studio.example.ts.net");
         QCOMPARE(Mounter::folderFor("sftp://me@nas:2222/srv"), Mounter::root() + "/sftp:host=nas,port=2222,user=me");
         QCOMPARE(Mounter::folderFor("smb://nas/share"), QString());
+    }
+
+    void starsAreKeptAndFollowWhatMoves()
+    {
+        QTemporaryDir data, home;
+        const QString file = data.filePath("folio/starred.json");
+        const QString plan = home.filePath("Work/my plan #1 100%.txt"), notes = home.filePath("notes.txt");
+        QVERIFY(QDir(home.path()).mkpath("Work"));
+        write(plan, "plan");
+        write(notes, "notes");
+        Stars stars(file);
+        QSignalSpy changed(&stars, &Stars::changed);
+        QCOMPARE(stars.toggle({plan}), QString());
+        QVERIFY(stars.has(plan) && !stars.has(notes));
+        QCOMPARE(changed.count(), 1);
+        // Another Folio has them too, now and as they change.
+        Stars other(file);
+        QVERIFY(other.has(plan));
+        // Some starred, the rest are too; all starred, they're all let go.
+        QCOMPARE(stars.toggle({plan, notes}), QString());
+        QVERIFY(stars.hasAll({plan, notes}));
+        QTRY_VERIFY(other.has(notes));
+        QCOMPARE(other.toggle({plan, notes}), QString());
+        QTRY_VERIFY(!stars.has(plan) && !stars.has(notes));
+
+        // Renamed or moved, an item takes its star along, and a folder
+        // those of what's in it.
+        QCOMPARE(stars.toggle({plan, home.filePath("Work")}), QString());
+        stars.moved(home.filePath("Work"), home.filePath("Projects"));
+        QCOMPARE(Stars::read(file), QStringList({home.filePath("Projects/my plan #1 100%.txt"), home.filePath("Projects")}));
+        QVERIFY(!stars.has(plan));
+        // Not one that only starts with the same name.
+        stars.moved(home.filePath("Proj"), home.filePath("Else"));
+        QVERIFY(stars.has(home.filePath("Projects")));
+
+        // A file that can't be understood is never written over.
+        write(file, "{not json");
+        QVERIFY(!stars.toggle({notes}).isEmpty());
+        QFile kept(file);
+        QVERIFY(kept.open(QIODevice::ReadOnly));
+        QCOMPARE(kept.readAll(), QByteArray("{not json"));
+    }
+
+    void starredListsOnlyWhatsThere()
+    {
+        QTemporaryDir data, home;
+        const QString file = data.filePath("starred.json");
+        QVERIFY(QDir(home.path()).mkpath("stick/Photos"));
+        write(home.filePath("b.txt"), "b");
+        write(home.filePath("stick/a.txt"), "a");
+        write(home.filePath(".hidden"), "h");
+        Stars stars(file);
+        QCOMPARE(stars.toggle({home.filePath("b.txt"), home.filePath("stick/a.txt"), home.filePath("stick/Photos"),
+                               home.filePath(".hidden")}), QString());
+        const auto names = [&](bool hidden = false) {
+            QStringList list;
+            for (const auto &entry : FolderModel::listStarred(file, hidden, "name"))
+                list << entry.name;
+            return list;
+        };
+        QCOMPARE(names(), QStringList({"a.txt", "b.txt", "Photos"}));
+        QCOMPARE(names(true).size(), 4);
+        // Unplugged, a drive's are out of the list, still starred, and back
+        // with it.
+        QVERIFY(QDir(home.path()).rename("stick", "away"));
+        QCOMPARE(names(), QStringList({"b.txt"}));
+        QVERIFY(stars.has(home.filePath("stick/a.txt")));
+        QVERIFY(QDir(home.path()).rename("away", "stick"));
+        QCOMPARE(names(), QStringList({"a.txt", "b.txt", "Photos"}));
     }
 
     void sidebarReordersPinsWithMouseAndKeyboard()

@@ -128,6 +128,7 @@ Places::Places(const QString &home, QObject *parent)
     // its icon, so a language switch renames them at once.
     m_places = {QVariantMap{{"icon", "home"}, {"path", QDir::cleanPath(m_home)}},
                 QVariantMap{{"icon", "recent"}, {"path", FolderModel::recentPath()}},
+                QVariantMap{{"icon", "star"}, {"path", FolderModel::starredPath()}},
                 QVariantMap{{"icon", "trash"}, {"path", QDir::cleanPath(FileOps::homeTrash() + "/files")}}};
     m_poll.setInterval(15000);
     connect(&m_poll, &QTimer::timeout, this, &Places::refresh);

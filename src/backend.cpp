@@ -1,5 +1,6 @@
 #include "backend.h"
 #include "fileops.h"
+#include "stars.h"
 #include "previewer.h"
 
 #include <QClipboard>
@@ -53,6 +54,7 @@ Backend::Backend(const QString &home, QObject *parent)
         if (!error.isEmpty())
             setMessage(tr("Couldn't connect to %1: %2").arg(m_mountName, error));
     });
+    connect(Stars::instance(), &Stars::changed, this, &Backend::rereadStarred);
     // The preview reports each file it steps to, and the grid follows.
     connect(&m_preview, &QProcess::readyReadStandardOutput, this, [this] {
         while (m_preview.canReadLine())
@@ -106,6 +108,8 @@ QString Backend::title() const {
     const QString p = path();
     if (p == FolderModel::recentPath())
         return tr("Recents");
+    if (p == FolderModel::starredPath())
+        return tr("Starred");
     if (FolderModel::isPluginView(p))
         return m_plugins ? m_plugins->views().value(p).toMap().value("title").toString() : p;
     if (p == trashPath())
@@ -128,7 +132,7 @@ QVariantList Backend::crumbs() const {
     const QString p = path();
     if (p == FolderModel::recentPath())
         return {QVariantMap{{"name", tr("Recents")}, {"path", p}}};
-    if (FolderModel::isPluginView(p))
+    if (FolderModel::isPluginView(p) || p == FolderModel::starredPath())
         return {QVariantMap{{"name", title()}, {"path", p}}};
     // The trash's files folder is an implementation detail; it's "Trash".
     if (p == trashPath())
@@ -473,6 +477,12 @@ void Backend::setPlaces(Places *places) {
     m_places = places;
     // A drive renamed or newly listed renames the title and first crumb.
     connect(places, &Places::changed, this, &Backend::placeChanged);
+    connect(places, &Places::changed, this, &Backend::rereadStarred);
+}
+
+void Backend::rereadStarred() {
+    if (path() == FolderModel::starredPath())
+        m_folder.reload();
 }
 
 void Backend::setPlugins(Plugins *plugins) {

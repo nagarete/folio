@@ -3998,6 +3998,43 @@ private slots:
         QVERIFY(!QFile::exists(fresh.filePath("z.txt")));
     }
 
+    // Told of every rename and move, and of undoing and redoing them, for
+    // stars to follow; never of a copy or of what's put in the trash.
+    void movesAreToldForStarsToFollow()
+    {
+        QTemporaryDir data, dir;
+        const auto restore = dataHomeAt(data.path());
+        FileOps::forgetHistory();
+        write(dir.filePath("a.txt"), "a");
+        QVERIFY(QDir(dir.path()).mkpath("sub"));
+        FileOps ops;
+        QSignalSpy moved(&ops, &FileOps::moved);
+        const auto last = [&] { return QStringList({moved.last().at(0).toString(), moved.last().at(1).toString()}); };
+        const QString a = dir.filePath("a.txt"), b = dir.filePath("b.txt"), in = dir.filePath("sub/b.txt");
+        QCOMPARE(ops.rename(a, "b.txt"), QString());
+        QCOMPARE(last(), QStringList({a, b}));
+        ops.cut({b});
+        ops.paste(dir.filePath("sub"));
+        QTRY_COMPARE(moved.count(), 2);
+        QCOMPARE(last(), QStringList({b, in}));
+        QTRY_VERIFY(ops.busy().isEmpty());
+        ops.undo();
+        QTRY_COMPARE(moved.count(), 3);
+        QCOMPARE(last(), QStringList({in, b}));
+        QTRY_VERIFY(ops.busy().isEmpty());
+        ops.redo();
+        QTRY_COMPARE(moved.count(), 4);
+        QCOMPARE(last(), QStringList({b, in}));
+        QTRY_VERIFY(ops.busy().isEmpty());
+        ops.copy({in});
+        ops.paste(dir.path());
+        QTRY_VERIFY(QFile::exists(b) && ops.busy().isEmpty());
+        ops.trash({b});
+        QTRY_VERIFY(!QFile::exists(b) && ops.busy().isEmpty());
+        QCOMPARE(moved.count(), 4);
+        FileOps::forgetHistory();
+    }
+
     void undoAndRedoRenameMoveAndTrash()
     {
         QTemporaryDir data, dir;

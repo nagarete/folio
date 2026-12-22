@@ -386,6 +386,9 @@ signals:
     // An item renamed from `from` to `to`, by Rename or by undoing or
     // redoing one, for the sidebar's pins to follow.
     void renamed(const QString &from, const QString &to);
+    // An item is now at `to` rather than `from`, renamed or moved, or put
+    // back by undoing or redoing either, for its star to follow.
+    void moved(const QString &from, const QString &to);
 
 private:
     void setBusy(const QString &busy);
@@ -450,6 +453,7 @@ private:
                        const QHash<QString, Choice> &choices = {}, bool duplicating = false);
     // Remembers a change for undo, forgetting what was undone before it.
     static void remember(const Change &change);
+    void tellMoved(const QList<Step> &steps);
     // Has every change remembered follow the items `job` made again under
     // another inode.
     static void renumber(const Job &job);

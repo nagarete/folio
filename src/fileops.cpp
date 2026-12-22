@@ -1355,6 +1355,8 @@ void FileOps::startTransfer(const QStringList &paths, const QString &folder, Mod
             if (releaseClipboard && result.error.isEmpty() && !job.cancelled
                 && pathsFrom(QGuiApplication::clipboard()->mimeData(), &cut) == paths && cut)
                 QGuiApplication::clipboard()->clear();
+            if (moving)
+                tellMoved(result.steps);
             if (!result.steps.isEmpty())
                 remember({duplicating ? Duplicating : moving ? Moving : Copying, name, int(result.made.size()),
                           result.steps});
@@ -2281,6 +2283,7 @@ QString FileOps::rename(const QString &path, const QString &name) {
                                   : tr("Couldn't rename %1.").arg(info.fileName());
     remember({Renaming, info.fileName(), 1, {identified({false, destination, path})}});
     emit renamed(path, destination);
+    emit moved(path, destination);
     emit done(info.absolutePath(), clean);
     return {};
 }
@@ -2519,6 +2522,13 @@ static bool flip(FileOps::Step &step, QString *error, FileOps::Job *job, QList<F
     return true;
 }
 
+// Each of these steps left its item at `path`, from `other`.
+void FileOps::tellMoved(const QList<Step> &steps) {
+    for (const Step &step : steps)
+        if (!step.trash && !step.folder)
+            emit moved(step.other, step.path);
+}
+
 void FileOps::undo() {
     step(true);
 }
@@ -2590,6 +2600,8 @@ void FileOps::step(bool undoing) {
                 sayStopped(job);
             else
                 emit notice(didMessage(change, undoing));
+            if (change.kind == Renaming || change.kind == Moving)
+                tellMoved(result.steps.mid(result.left));
             // A rename undone or redone moves the item back or on again;
             // each flipped step is now at `path`, from `other`.
             if (change.kind == Renaming)

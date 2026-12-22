@@ -8312,6 +8312,46 @@ private slots:
         QTRY_VERIFY(backend->folder()->selectedPaths().isEmpty());
     }
 
+    // Ctrl+D stars what's selected: its row and tile show it, Starred lists
+    // it, and it keeps its star when it's renamed.
+    void ctrlDStarsTheSelection()
+    {
+        QTemporaryDir home, data;
+        const auto restore = dataHomeAt(data.path());
+        // The app's own stars, made again to read this test's file.
+        delete Stars::instance();
+        const auto forget = qScopeGuard([] { delete Stars::instance(); });
+        write(home.filePath("alpha.txt"), "a");
+        write(home.filePath("beta.txt"), "b");
+        FolioWindowFixture f(home.path(), home.path(), QStringLiteral("list"), QSize(1100, 640), 2);
+        QVERIFY(f.ready);
+        auto item = [&](const QString &name) {
+            return findVisibleItem(f.pane, [&](QQuickItem *it) {
+                return it->property("name").toString() == name && it->metaObject()->indexOfProperty("starred") >= 0;
+            });
+        };
+        const auto starred = [&](const QString &name) { return item(name) && item(name)->property("starred").toBool(); };
+        QTRY_VERIFY(item("alpha.txt"));
+        QVERIFY(!starred("alpha.txt"));
+        QTest::keyClick(f.window, Qt::Key_D, Qt::ControlModifier);
+        QTRY_VERIFY(starred("alpha.txt"));
+        QVERIFY(!starred("beta.txt"));
+        QVERIFY(item("alpha.txt")->findChild<QQuickItem *>("star")->isVisible());
+        f.window->setProperty("viewMode", QStringLiteral("grid"));
+        QTRY_VERIFY(starred("alpha.txt") && item("alpha.txt")->findChild<QQuickItem *>("star"));
+
+        QCOMPARE(f.pane->property("paneFileOps").value<FileOps *>()->rename(home.filePath("alpha.txt"), "gamma.txt"), QString());
+        QTRY_VERIFY(starred("gamma.txt"));
+        f.backend->navigate(FolderModel::starredPath());
+        QCOMPARE(f.backend->title(), QString("Starred"));
+        QTRY_COMPARE(f.backend->folder()->count(), 1);
+        QCOMPARE(f.backend->folder()->get(0).value("path").toString(), home.filePath("gamma.txt"));
+        QTRY_COMPARE(f.pane->property("current").toMap().value("path").toString(), home.filePath("gamma.txt"));
+        // Pressed again there, it's out of the list.
+        QTest::keyClick(f.window, Qt::Key_D, Qt::ControlModifier);
+        QTRY_COMPARE(f.backend->folder()->count(), 0);
+    }
+
     // Navigating with the keyboard suppresses mouse hover highlights, and
     // navigating with the mouse suppresses keyboard-only focus highlights.
     void keyboardNavigationHidesMouseHoverAndMouseHidesKeyboardHighlights()
