@@ -1,5 +1,7 @@
 #pragma once
 
+#include "itemmove.h"
+
 #include <QDateTime>
 #include <QEventLoopLocker>
 #include <QObject>
@@ -96,6 +98,8 @@ public:
         // What an undo or redo stopped partway had moved of an item, put
         // back (`back`) before the item goes again, and never redone.
         bool back = false;
+        // The folder a merge put a removed one's items into (`folder`).
+        QString into = {};
     };
     // What undo names: the kind of change, and the item or how many.
     enum Kind { Renaming, Moving, Copying, Duplicating, MakingFolder, Compressing, Extracting, Trashing };
@@ -386,9 +390,9 @@ signals:
     // An item renamed from `from` to `to`, by Rename or by undoing or
     // redoing one, for the sidebar's pins to follow.
     void renamed(const QString &from, const QString &to);
-    // An item is now at `to` rather than `from`, renamed or moved, or put
-    // back by undoing or redoing either, for its star to follow.
-    void moved(const QString &from, const QString &to);
+    // Items renamed or moved, or put back by undoing or redoing either, in
+    // the order they went, for their stars to follow: all of a job's at once.
+    void moved(const ItemMoves &moves);
 
 private:
     void setBusy(const QString &busy);
@@ -453,7 +457,7 @@ private:
                        const QHash<QString, Choice> &choices = {}, bool duplicating = false);
     // Remembers a change for undo, forgetting what was undone before it.
     static void remember(const Change &change);
-    void tellMoved(const QList<Step> &steps);
+    void tellMoved(const ItemMoves &moves);
     // Has every change remembered follow the items `job` made again under
     // another inode.
     static void renumber(const Job &job);

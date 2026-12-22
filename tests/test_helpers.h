@@ -40,6 +40,7 @@
 #include "notifications.h"
 #include "places.h"
 #include "plugins.h"
+#include "starredlist.h"
 #include "stars.h"
 #include "theme.h"
 #include "thumbnails.h"

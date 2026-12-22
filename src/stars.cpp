@@ -17,7 +17,9 @@
 
 Stars::Stars(const QString &file, QObject *parent)
     : QObject(parent), m_file(file.isEmpty() ? defaultFile() : file) {
-    // The file is replaced when it's written, so its folder is watched too.
+    // The file is replaced when it's written, so its folder is watched too,
+    // made now for another Folio's first star to be seen.
+    QDir().mkpath(QFileInfo(m_file).absolutePath());
     connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this, &Stars::reload);
     connect(&m_watcher, &QFileSystemWatcher::fileChanged, this, &Stars::reload);
     reload();
@@ -111,31 +113,105 @@ bool Stars::hasAll(const QStringList &paths) const {
     return !paths.isEmpty() && std::all_of(paths.begin(), paths.end(), [&](const QString &path) { return has(path); });
 }
 
+QString Stars::problem() const {
+    return tr("Couldn't save the stars to %1.").arg(m_file);
+}
+
 QString Stars::toggle(const QStringList &paths) {
     if (paths.isEmpty())
         return {};
     const bool unstar = hasAll(paths);
     const bool saved = change([&](QStringList &starred) {
-        for (const QString &path : paths) {
-            if (unstar)
-                starred.removeAll(path);
-            else if (!starred.contains(path))
-                starred << path;
+        if (unstar) {
+            const QSet<QString> gone(paths.begin(), paths.end());
+            starred.removeIf([&](const QString &path) { return gone.contains(path); });
+            return;
         }
+        QSet<QString> have(starred.begin(), starred.end());
+        for (const QString &path : paths)
+            if (!have.contains(path)) {
+                have.insert(path);
+                starred << path;
+            }
     });
-    return saved ? QString() : tr("Couldn't save the stars to %1.").arg(m_file);
+    return saved ? QString() : problem();
 }
 
-void Stars::moved(const QString &from, const QString &to) {
-    const QString inside = from + QLatin1Char('/');
-    if (std::none_of(m_paths.cbegin(), m_paths.cend(),
-                     [&](const QString &path) { return path == from || path.startsWith(inside); }))
-        return;
-    change([&](QStringList &starred) {
-        // What was at `to` before isn't there any more.
-        starred.removeAll(to);
-        for (QString &path : starred)
-            if (path == from || path.startsWith(inside))
-                path = to + path.mid(from.size());
+// Takes the stars in `starred` along with `moves`. Returns whether any went.
+bool Stars::carry(QStringList &starred, const ItemMoves &moves, Merges &merges) {
+    // Every starred path and the folders it's in, so a move that takes no
+    // star along costs one look.
+    QSet<QString> holding;
+    const auto note = [&](QString path) {
+        while (!path.isEmpty() && !holding.contains(path)) {
+            holding.insert(path);
+            path.truncate(qMax<qsizetype>(0, path.lastIndexOf(QLatin1Char('/'))));
+        }
+    };
+    for (const QString &path : std::as_const(starred))
+        note(path);
+    bool any = false;
+    for (const ItemMove &move : moves) {
+        const bool holds = holding.contains(move.from);
+        if (move.kind == ItemMove::Whole) {
+            const QString inside = move.from + QLatin1Char('/');
+            const auto goes = [&](const QString &path) { return path == move.from || path.startsWith(inside); };
+            if (!holds || std::none_of(starred.cbegin(), starred.cend(), goes))
+                continue;
+            // What was at `to` before isn't there any more.
+            starred.removeAll(move.to);
+            for (QString &path : starred)
+                if (goes(path)) {
+                    path = move.to + path.mid(move.from.size());
+                    note(path);
+                }
+            any = true;
+            continue;
+        }
+        // A merge takes only the folder's own star, and gives it back only
+        // if it had one.
+        const bool merging = move.kind == ItemMove::Merged;
+        const auto pair = merging ? std::pair(move.from, move.to) : std::pair(move.to, move.from);
+        const bool took = merges.contains(pair);
+        const bool stays = merges.take(pair);
+        const qsizetype at = holds && (merging || took) ? starred.indexOf(move.from) : -1;
+        if (at < 0)
+            continue;
+        const bool there = starred.contains(move.to);
+        if (merging)
+            merges.insert(pair, there);
+        if (!merging && stays) {
+            if (!there)
+                starred << move.to;
+        } else if (there) {
+            starred.removeAt(at);
+        } else {
+            starred[at] = move.to;
+        }
+        note(move.to);
+        any = true;
+    }
+    return any;
+}
+
+QString Stars::moved(const ItemMoves &moves) {
+    // As the file has them now: another Folio may have starred one of these
+    // a moment ago.
+    bool ok = false;
+    QStringList starred = read(m_file, &ok);
+    if (!ok)
+        starred = m_paths.values();
+    Merges merges = m_merges;
+    if (!carry(starred, moves, merges)) {
+        m_merges = merges;
+        return {};
+    }
+    const bool saved = change([&](QStringList &now) {
+        merges = m_merges;
+        carry(now, moves, merges);
     });
+    if (!saved)
+        return problem();
+    m_merges = merges;
+    return {};
 }

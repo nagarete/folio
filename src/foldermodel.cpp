@@ -1,5 +1,6 @@
 #include "foldermodel.h"
 #include "fileops.h"
+#include "starredlist.h"
 #include "stars.h"
 
 #include <QCache>
@@ -1602,18 +1603,11 @@ QVector<FolderModel::Entry> FolderModel::listRecent(const QString &xbel, bool sh
 QVector<FolderModel::Entry> FolderModel::listStarred(const QString &file, bool showHidden, const QString &sort,
                                                      const std::function<bool()> &stop, const QLocale &locale,
                                                      bool foldersFirst) {
-    QVector<Entry> entries;
-    QMimeDatabase mimes;
-    const QStringList paths = Stars::read(file);
-    for (const QString &path : paths) {
-        // Each check can wait on a slow drive, so leaving Starred stops it.
-        if (stop && stop())
-            return {};
-        // One that's gone, or on a drive or phone that's away, isn't shown.
-        const QFileInfo info(path);
-        if (info.exists() && (showHidden || !info.fileName().startsWith('.')))
-            entries.push_back(entryFor(info, mimes));
-    }
+    QStringList paths = Stars::read(file);
+    if (!showHidden)
+        paths.removeIf([](const QString &path) { return QFileInfo(path).fileName().startsWith('.'); });
+    // One that's gone, or on a drive or phone that's away, isn't shown.
+    QVector<Entry> entries = StarredList::read(paths, stop);
     sortEntries(entries, sort, locale, foldersFirst);
     return entries;
 }
@@ -2031,7 +2025,8 @@ void FolderModel::reload() {
     });
     const QString recentXbel = path == recentPath() ? recentFile() : QString();
     const QString starredFile = path == starredPath() ? Stars::defaultFile() : QString();
-    watcher->setFuture(QtConcurrent::run(&FolderModel::listingPool(), [path, recentXbel, starredFile, showHidden, sort, foldersFirst, query, items, filter, expanded, latest, generation, locale] {
+    QThreadPool &pool = path == starredPath() ? StarredList::pool() : listingPool();
+    watcher->setFuture(QtConcurrent::run(&pool, [path, recentXbel, starredFile, showHidden, sort, foldersFirst, query, items, filter, expanded, latest, generation, locale] {
         QString error;
         const auto overtaken = [&] { return *latest != generation; };
         // Finding the drives' trash looks over every mount, so it's done here,

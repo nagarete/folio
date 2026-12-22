@@ -1,6 +1,9 @@
 #pragma once
 
+#include "itemmove.h"
+
 #include <QFileSystemWatcher>
+#include <QHash>
 #include <QObject>
 #include <QSet>
 #include <QStringList>
@@ -33,13 +36,14 @@ public:
     // away. Returns why it couldn't, or an empty string.
     Q_INVOKABLE QString toggle(const QStringList &paths);
 
-public slots:
-    // An item went from `from` to `to`: its star, and those of what's in
-    // it, go with it.
-    void moved(const QString &from, const QString &to);
+    // Items went elsewhere: their stars, and those of what's in them, go
+    // with them, in one write. Returns why it couldn't, or an empty string.
+    QString moved(const ItemMoves &moves);
 
 signals:
     void changed();
+    // A server or phone that kept Starred waiting has answered since.
+    void answered();
 
 private:
     void reload();
@@ -47,9 +51,15 @@ private:
     // Reads the file, lets `edit` change what it lists, and writes it back,
     // with other Folios kept from writing in between.
     bool change(const std::function<void(QStringList &)> &edit);
+    // The folders whose star went to the one they were merged into, and
+    // whether that had one of its own, which it keeps when they're parted.
+    using Merges = QHash<std::pair<QString, QString>, bool>;
+    static bool carry(QStringList &starred, const ItemMoves &moves, Merges &merges);
+    QString problem() const;
 
     QString m_file;
     QSet<QString> m_paths;
+    Merges m_merges;
     int m_revision = 0;
     QFileSystemWatcher m_watcher;
 };

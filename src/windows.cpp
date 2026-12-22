@@ -75,7 +75,10 @@ Windows::Pane Windows::makePane(QQmlComponent &component, QQmlContext *parent, Q
     pane.fileOps = new FileOps(this);
     pane.backend->setFileOps(pane.fileOps);
     // Here, not in the pane: a move goes on once its window has closed.
-    connect(pane.fileOps, &FileOps::moved, Stars::instance(), &Stars::moved);
+    connect(pane.fileOps, &FileOps::moved, pane.fileOps, [ops = pane.fileOps](const ItemMoves &moves) {
+        if (const QString problem = Stars::instance()->moved(moves); !problem.isEmpty())
+            emit ops->failed(problem);
+    });
     pane.context->setContextProperty("backend", pane.backend);
     pane.context->setContextProperty("fileOps", pane.fileOps);
     if (chooser) {

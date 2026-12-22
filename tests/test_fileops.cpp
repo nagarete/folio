@@ -4009,7 +4009,10 @@ private slots:
         QVERIFY(QDir(dir.path()).mkpath("sub"));
         FileOps ops;
         QSignalSpy moved(&ops, &FileOps::moved);
-        const auto last = [&] { return QStringList({moved.last().at(0).toString(), moved.last().at(1).toString()}); };
+        const auto last = [&] {
+            const auto moves = moved.last().at(0).value<ItemMoves>();
+            return moves.size() == 1 ? QStringList({moves[0].from, moves[0].to}) : QStringList();
+        };
         const QString a = dir.filePath("a.txt"), b = dir.filePath("b.txt"), in = dir.filePath("sub/b.txt");
         QCOMPARE(ops.rename(a, "b.txt"), QString());
         QCOMPARE(last(), QStringList({a, b}));
@@ -4032,6 +4035,83 @@ private slots:
         ops.trash({b});
         QTRY_VERIFY(!QFile::exists(b) && ops.busy().isEmpty());
         QCOMPARE(moved.count(), 4);
+        FileOps::forgetHistory();
+    }
+
+    void aDropFromTwoDrivesTakesTheStarOfWhatMoves()
+    {
+        // Named for its first item, which is copied from another drive, a
+        // drop still moves the ones on this drive, and undo moves them back.
+        const auto other = elsewhere();
+        if (!other)
+            QSKIP("Needs a second drive.");
+        QTemporaryDir data, dir;
+        const auto restore = dataHomeAt(data.path());
+        FileOps::forgetHistory();
+        QVERIFY(QDir(dir.path()).mkpath("into"));
+        const QString copied = other->filePath("copied.txt"), here = dir.filePath("here.txt");
+        const QString there = dir.filePath("into/here.txt");
+        write(copied, "c");
+        write(here, "h");
+        Stars stars(data.filePath("starred.json"));
+        QCOMPARE(stars.toggle({copied, here}), QString());
+        FileOps ops;
+        connect(&ops, &FileOps::moved, &stars, [&](const ItemMoves &moves) { QCOMPARE(stars.moved(moves), QString()); });
+        ops.dropInto({QUrl::fromLocalFile(copied), QUrl::fromLocalFile(here)}, dir.filePath("into"));
+        QTRY_VERIFY(QFile::exists(there) && ops.busy().isEmpty());
+        QVERIFY(QFile::exists(copied) && !QFile::exists(here));
+        QVERIFY(stars.has(copied) && stars.has(there) && !stars.has(here));
+        ops.undo();
+        QTRY_VERIFY(QFile::exists(here) && ops.busy().isEmpty());
+        QVERIFY(stars.has(copied) && stars.has(here) && !stars.has(there));
+        FileOps::forgetHistory();
+    }
+
+    void aMergedFoldersStarGoesWithIt_data()
+    {
+        QTest::addColumn<bool>("from");
+        QTest::addColumn<bool>("to");
+        QTest::newRow("the one that goes") << true << false;
+        QTest::newRow("the one that stays") << false << true;
+        QTest::newRow("both") << true << true;
+    }
+
+    void aMergedFoldersStarGoesWithIt()
+    {
+        QFETCH(bool, from);
+        QFETCH(bool, to);
+        QTemporaryDir data, dir;
+        const auto restore = dataHomeAt(data.path());
+        FileOps::forgetHistory();
+        QVERIFY(QDir(dir.path()).mkpath("album") && QDir(dir.path()).mkpath("to/album"));
+        const QString goes = dir.filePath("album"), stays = dir.filePath("to/album");
+        write(goes + "/a.jpg", "a");
+        write(stays + "/b.jpg", "b");
+        QStringList before{goes + "/a.jpg", stays + "/b.jpg"};
+        if (from)
+            before << goes;
+        if (to)
+            before << stays;
+        const QStringList after{stays + "/a.jpg", stays + "/b.jpg", stays};
+        const auto sorted = [](QStringList paths) { paths.sort(); return paths; };
+        const QString file = data.filePath("starred.json");
+        Stars stars(file);
+        QCOMPARE(stars.toggle(before), QString());
+        FileOps ops;
+        connect(&ops, &FileOps::moved, &stars, [&](const ItemMoves &moves) { QCOMPARE(stars.moved(moves), QString()); });
+        ops.cut({goes});
+        ops.paste(dir.filePath("to"));
+        ops.answerClash("replace", false);
+        QTRY_VERIFY(ops.busy().isEmpty());
+        QVERIFY(!QFile::exists(goes));
+        QCOMPARE(sorted(Stars::read(file)), sorted(after));
+        // Undone, each folder has the star it had, and none it hadn't.
+        ops.undo();
+        QTRY_VERIFY(QFile::exists(goes) && ops.busy().isEmpty());
+        QCOMPARE(sorted(Stars::read(file)), sorted(before));
+        ops.redo();
+        QTRY_VERIFY(!QFile::exists(goes) && ops.busy().isEmpty());
+        QCOMPARE(sorted(Stars::read(file)), sorted(after));
         FileOps::forgetHistory();
     }
 
@@ -4904,11 +4984,25 @@ private slots:
         write(from.filePath("box/a.txt"), "a");
         write(from.filePath("box/sub/b.txt"), "b");
         write(from.filePath("box/z.txt"), "z");
+        // Starred, each keeps its star wherever the stop left it.
+        const QString file = data.filePath("starred.json");
+        Stars stars(file);
+        const auto starred = [&](const QStringList &paths) {
+            QStringList now = Stars::read(file), then = paths;
+            now.sort();
+            then.sort();
+            return now == then;
+        };
+        const QStringList home{from.filePath("box/a.txt"), from.filePath("box/z.txt")};
+        const QStringList away{other->filePath("box/a.txt"), other->filePath("box/z.txt")};
+        QCOMPARE(stars.toggle(home), QString());
         FileOps ops;
+        connect(&ops, &FileOps::moved, &stars, [&](const ItemMoves &moves) { QCOMPARE(stars.moved(moves), QString()); });
         QSignalSpy failed(&ops, &FileOps::failed);
         ops.cut({from.filePath("box")});
         ops.paste(other->path());
         QTRY_VERIFY(ops.busy().isEmpty());
+        QVERIFY(starred(away));
         const QByteArray pipe = QFile::encodeName(other->filePath("box/pipe"));
         QVERIFY(mkfifo(pipe.constData(), 0600) == 0);
         ops.undo();
@@ -4924,6 +5018,7 @@ private slots:
         QTRY_VERIFY(ops.busy().isEmpty());
         QCOMPARE(contents(from.filePath("box/a.txt")), QByteArray("a"));
         QCOMPARE(contents(other->filePath("box/z.txt")), QByteArray("z"));
+        QVERIFY(starred({home[0], away[1]}));
         QVERIFY(QFile::remove(other->filePath("box/pipe")));
         ops.undo();
         QTRY_VERIFY(ops.busy().isEmpty());
@@ -4933,6 +5028,7 @@ private slots:
         QCOMPARE(contents(from.filePath("box/z.txt")), QByteArray("z"));
         QVERIFY(!QFileInfo::exists(other->filePath("box")));
         QCOMPARE(ops.undoName(), QString());
+        QVERIFY(starred(home));
         ops.redo();
         QTRY_VERIFY(ops.busy().isEmpty());
         QCOMPARE(failed.count(), 0);

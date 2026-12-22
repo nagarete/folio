@@ -276,7 +276,7 @@ FocusScope {
     }
     Shortcut { sequences: ["Alt+Return", "Alt+Enter", "Menu"]; enabled: pane.keys; onActivated: pane.showKeyFileMenu(false) }
     Shortcut { sequence: "Shift+F10"; enabled: pane.keys; onActivated: pane.showKeyFileMenu(true) }
-    Shortcut { sequence: "Ctrl+D"; enabled: pane.fileKeys && !pane.inTrash; onActivated: pane.toggleStar(pane.selectedPaths()) }
+    Shortcut { sequence: "Ctrl+D"; autoRepeat: false; enabled: pane.fileKeys && !pane.inTrash; onActivated: pane.toggleStar(pane.selectedPaths()) }
     Shortcut { sequence: "Ctrl+Shift+D"; enabled: pane.fileKeys && !pane.inTrash; onActivated: if (pane.current.path) fileOps.duplicate(pane.current.path) }
     Shortcut { sequences: [StandardKey.New]; enabled: pane.paneKeys; onActivated: backend.newWindow() }
     Shortcut { sequence: "Ctrl+Shift+N"; enabled: pane.fileKeys && !pane.inTrash; onActivated: pane.openNewFolder(backend.path) }

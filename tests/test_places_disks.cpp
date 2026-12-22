@@ -1,5 +1,7 @@
 #include "test_helpers.h"
 
+#include <QElapsedTimer>
+#include <QSemaphore>
 #include <QDBusArgument>
 #include <QDBusConnection>
 #include <QDBusMessage>
@@ -706,19 +708,122 @@ private slots:
         // Renamed or moved, an item takes its star along, and a folder
         // those of what's in it.
         QCOMPARE(stars.toggle({plan, home.filePath("Work")}), QString());
-        stars.moved(home.filePath("Work"), home.filePath("Projects"));
+        QCOMPARE(stars.moved({{ItemMove::Whole, home.filePath("Work"), home.filePath("Projects")}}), QString());
         QCOMPARE(Stars::read(file), QStringList({home.filePath("Projects/my plan #1 100%.txt"), home.filePath("Projects")}));
         QVERIFY(!stars.has(plan));
         // Not one that only starts with the same name.
-        stars.moved(home.filePath("Proj"), home.filePath("Else"));
+        QCOMPARE(stars.moved({{ItemMove::Whole, home.filePath("Proj"), home.filePath("Else")}}), QString());
         QVERIFY(stars.has(home.filePath("Projects")));
 
         // A file that can't be understood is never written over.
         write(file, "{not json");
         QVERIFY(!stars.toggle({notes}).isEmpty());
+        // Nor does a star that couldn't follow its file go unsaid.
+        QVERIFY(!stars.moved({{ItemMove::Whole, home.filePath("Projects"), home.filePath("Else")}}).isEmpty());
+        QCOMPARE(stars.moved({{ItemMove::Whole, notes, home.filePath("Else")}}), QString());
         QFile kept(file);
         QVERIFY(kept.open(QIODevice::ReadOnly));
         QCOMPARE(kept.readAll(), QByteArray("{not json"));
+    }
+
+    void starsFromAnotherFolioFollowToo()
+    {
+        // Both start before there's a folder to keep stars in.
+        QTemporaryDir data;
+        const QString file = data.filePath("share/folio/starred.json");
+        Stars one(file), other(file);
+        QCOMPARE(other.toggle({"/tmp/a.txt"}), QString());
+        // Renamed here before this one has heard of the star.
+        QCOMPARE(one.moved({{ItemMove::Whole, "/tmp/a.txt", "/tmp/b.txt"}}), QString());
+        QCOMPARE(Stars::read(file), QStringList({"/tmp/b.txt"}));
+        QTRY_VERIFY(other.has("/tmp/b.txt") && !other.has("/tmp/a.txt"));
+        QCOMPARE(other.toggle({"/tmp/c.txt"}), QString());
+        QTRY_VERIFY(one.has("/tmp/c.txt"));
+    }
+
+    void manyStarsMoveInOneWrite()
+    {
+        QTemporaryDir data;
+        Stars stars(data.filePath("starred.json"));
+        QStringList paths, gone;
+        ItemMoves moves;
+        for (int i = 0; i < 3000; ++i) {
+            paths << QStringLiteral("/tmp/from/%1").arg(i);
+            gone << QStringLiteral("/tmp/to/%1").arg(i);
+            moves << ItemMove{ItemMove::Whole, paths.last(), gone.last()};
+        }
+        QCOMPARE(stars.toggle(paths), QString());
+        QSignalSpy changed(&stars, &Stars::changed);
+        QCOMPARE(stars.moved(moves), QString());
+        QCOMPARE(changed.count(), 1);
+        QVERIFY(stars.hasAll(gone) && !stars.has(paths.first()));
+    }
+
+    void starredDoesntWaitOnAMountThatWontAnswer()
+    {
+        QTemporaryDir home;
+        QVERIFY(QDir(home.path()).mkpath("server") && QDir(home.path()).mkpath("phone"));
+        const QString here = home.filePath("here.txt"), far = home.filePath("server/far.txt");
+        const QString phone = home.filePath("phone/song.mp3"), link = home.filePath("link");
+        write(here, "h");
+        write(far, "f");
+        write(phone, "p");
+        QVERIFY(QFile::link(home.filePath("server"), link));
+        QSemaphore answer;
+        const auto unstick = qScopeGuard([&] { answer.release(10); });
+        std::atomic<int> asked = 0;
+        StarredList::Options options;
+        options.patience = 1500;
+        options.mounts = QList<StarredList::Mount>{{"/", false, false}, {home.filePath("server"), true, false},
+                                                   {home.filePath("phone"), true, false}};
+        options.before = [&, server = home.filePath("server/")](const QString &path) {
+            if (path.startsWith(server) || path.contains("/link/")) {
+                ++asked;
+                answer.acquire();
+            }
+        };
+        const auto names = [&] {
+            QStringList list;
+            for (const auto &entry : StarredList::read({far, here, phone, link + "/far.txt"}, {}, options))
+                list << entry.name;
+            list.sort();
+            return list;
+        };
+        QElapsedTimer timer;
+        timer.start();
+        QCOMPARE(names(), QStringList({"here.txt", "song.mp3"}));
+        QVERIFY(timer.elapsed() < 10000);
+        // Still stuck, it isn't asked again, nor waited for.
+        timer.restart();
+        QCOMPARE(names(), QStringList({"here.txt", "song.mp3"}));
+        QVERIFY(timer.elapsed() < 1400);
+        QCOMPARE(asked.load(), 1);
+        // Answering at last, it says so, and what it said is listed.
+        QSignalSpy answered(Stars::instance(), &Stars::answered);
+        answer.release(2);
+        QTRY_COMPARE(answered.count(), 1);
+        QCOMPARE(names(), QStringList({"far.txt", "far.txt", "here.txt", "song.mp3"}));
+        QCOMPARE(asked.load(), 2);
+    }
+
+    void starredKnowsWhichMountsCanStopAnswering()
+    {
+        const auto mounts = StarredList::parseMounts(
+            "22 1 0:20 / / rw shared:1 - btrfs /dev/sda2 rw\n"
+            "30 22 0:44 / /mnt/my\\040nas rw - cifs //nas/films rw\n"
+            "31 22 0:45 / /run/user/1000/gvfs rw - fuse.gvfsd-fuse gvfsd-fuse rw\n"
+            "32 22 0:46 / /auto rw - autofs systemd-1 rw\n"
+            "33 32 8:1 / /auto rw - ext4 /dev/sdb1 rw\n"
+            "34 22 8:2 / /run/media/stick rw - fuseblk /dev/sdc1 rw\n");
+        QCOMPARE(mounts.size(), 6);
+        const auto on = [&](const QString &path) { return StarredList::slowMountOf(path, mounts); };
+        QCOMPARE(on("/mnt/my nas/a/b.mkv"), QString("/mnt/my nas"));
+        QCOMPARE(on("/mnt/my nas 2/b.mkv"), QString());
+        // Each server or phone GVfs has is one of its own.
+        QCOMPARE(on("/run/user/1000/gvfs/mtp:host=Phone/DCIM/a.jpg"), QString("/run/user/1000/gvfs/mtp:host=Phone"));
+        QCOMPARE(on("/auto/a"), QString());
+        QCOMPARE(on("/run/media/stick/a"), QString());
+        QCOMPARE(on("/home/a"), QString());
     }
 
     void starredListsOnlyWhatsThere()

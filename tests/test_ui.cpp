@@ -8336,6 +8336,9 @@ private slots:
         QTest::keyClick(f.window, Qt::Key_D, Qt::ControlModifier);
         QTRY_VERIFY(starred("alpha.txt"));
         QVERIFY(!starred("beta.txt"));
+        // Held down, it doesn't keep starring and unstarring.
+        QTest::simulateEvent(f.window, true, Qt::Key_D, Qt::ControlModifier, QString(), true);
+        QVERIFY(starred("alpha.txt"));
         QVERIFY(item("alpha.txt")->findChild<QQuickItem *>("star")->isVisible());
         f.window->setProperty("viewMode", QStringLiteral("grid"));
         QTRY_VERIFY(starred("alpha.txt") && item("alpha.txt")->findChild<QQuickItem *>("star"));
