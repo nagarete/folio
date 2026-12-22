@@ -13,8 +13,11 @@ class QThreadPool;
 // has stopped answering holding anything up: what's on each such mount is
 // looked at on a thread of its own, and waited for only so long. What's
 // there by then is listed. When the rest answers, Stars says so
-// (Stars::answered), and the next listing has it. A mount still not
-// answering isn't asked again until it does.
+// (Stars::answered), and listing again has it. A mount still not answering
+// isn't asked again until it does.
+//
+// Each mount is asked once for every askAgain(), however many windows list
+// it and however late it answers: its answer is good until the next.
 namespace StarredList {
 
 struct Mount {
@@ -33,6 +36,10 @@ struct Options {
     std::function<void(const QString &)> before;
 };
 
+// What the slow mounts have said is out of date: a listing after this asks
+// them again. Not for one made because a mount answered (Stars::answered),
+// or the mounts would be asked forever.
+void askAgain();
 // Listings run here one at a time, apart from folders'.
 QThreadPool &pool();
 QVector<FolderModel::Entry> read(const QStringList &paths, const std::function<bool()> &stop = {},

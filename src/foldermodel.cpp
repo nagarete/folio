@@ -1603,11 +1603,12 @@ QVector<FolderModel::Entry> FolderModel::listRecent(const QString &xbel, bool sh
 QVector<FolderModel::Entry> FolderModel::listStarred(const QString &file, bool showHidden, const QString &sort,
                                                      const std::function<bool()> &stop, const QLocale &locale,
                                                      bool foldersFirst) {
-    QStringList paths = Stars::read(file);
-    if (!showHidden)
-        paths.removeIf([](const QString &path) { return QFileInfo(path).fileName().startsWith('.'); });
+    const QStringList paths = Stars::read(file);
     // One that's gone, or on a drive or phone that's away, isn't shown.
     QVector<Entry> entries = StarredList::read(paths, stop);
+    // After, so windows showing hidden files and not share one answer.
+    if (!showHidden)
+        entries.removeIf([](const Entry &entry) { return entry.name.startsWith('.'); });
     sortEntries(entries, sort, locale, foldersFirst);
     return entries;
 }
@@ -1963,6 +1964,12 @@ int FolderModel::itemCount(const QString &folder, bool showHidden, const std::fu
 }
 
 void FolderModel::reload() {
+    if (m_path == starredPath())
+        StarredList::askAgain();
+    relist();
+}
+
+void FolderModel::relist() {
     if (m_path.isEmpty())
         return;
     const quint64 generation = ++m_generation;

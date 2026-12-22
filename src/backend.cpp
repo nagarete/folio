@@ -55,7 +55,10 @@ Backend::Backend(const QString &home, QObject *parent)
             setMessage(tr("Couldn't connect to %1: %2").arg(m_mountName, error));
     });
     connect(Stars::instance(), &Stars::changed, this, &Backend::rereadStarred);
-    connect(Stars::instance(), &Stars::answered, this, &Backend::rereadStarred);
+    connect(Stars::instance(), &Stars::answered, this, [this] {
+        if (path() == FolderModel::starredPath())
+            m_folder.relist();
+    });
     // The preview reports each file it steps to, and the grid follows.
     connect(&m_preview, &QProcess::readyReadStandardOutput, this, [this] {
         while (m_preview.canReadLine())

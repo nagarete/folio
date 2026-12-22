@@ -747,15 +747,22 @@ private slots:
         Stars stars(data.filePath("starred.json"));
         QStringList paths, gone;
         ItemMoves moves;
-        for (int i = 0; i < 3000; ++i) {
+        for (int i = 0; i < 20000; ++i) {
             paths << QStringLiteral("/tmp/from/%1").arg(i);
             gone << QStringLiteral("/tmp/to/%1").arg(i);
             moves << ItemMove{ItemMove::Whole, paths.last(), gone.last()};
         }
         QCOMPARE(stars.toggle(paths), QString());
         QSignalSpy changed(&stars, &Stars::changed);
+        QElapsedTimer timer;
+        timer.start();
         QCOMPARE(stars.moved(moves), QString());
+        // A fraction of a second: looking through every star for each took 7.
+        qInfo() << "moved 20000 stars in" << timer.elapsed() << "ms";
+        QVERIFY(timer.elapsed() < 3000);
         QCOMPARE(changed.count(), 1);
+        // In the order they were starred.
+        QCOMPARE(Stars::read(data.filePath("starred.json")), gone);
         QVERIFY(stars.hasAll(gone) && !stars.has(paths.first()));
     }
 
@@ -804,6 +811,108 @@ private slots:
         QTRY_COMPARE(answered.count(), 1);
         QCOMPARE(names(), QStringList({"far.txt", "far.txt", "here.txt", "song.mp3"}));
         QCOMPARE(asked.load(), 2);
+    }
+
+    void starredAsksASlowMountOnceForEachReload()
+    {
+        // Two phones answer after Starred has stopped waiting, one after the
+        // other, with two windows on it: both end with everything, and
+        // neither phone is asked again for having answered.
+        QTemporaryDir home;
+        QVERIFY(QDir(home.path()).mkpath("one") && QDir(home.path()).mkpath("two"));
+        const QStringList paths{home.filePath("one/a.txt"), home.filePath("two/b.txt")};
+        write(paths[0], "a");
+        write(paths[1], "b");
+        std::atomic<int> asked = 0;
+        StarredList::Options options;
+        options.patience = 100;
+        options.mounts = QList<StarredList::Mount>{{"/", false, false}, {home.filePath("one"), true, false},
+                                                   {home.filePath("two"), true, false}};
+        options.before = [&](const QString &path) {
+            ++asked;
+            QThread::msleep(path == paths[0] ? 300 : 500);
+        };
+        QStringList windows[2];
+        const auto list = [&](QStringList &window) {
+            window.clear();
+            for (const auto &entry : StarredList::read(paths, {}, options))
+                window << entry.name;
+            window.sort();
+        };
+        QObject context;
+        int answers = 0;
+        connect(Stars::instance(), &Stars::answered, &context, [&] {
+            ++answers;
+            list(windows[0]);
+            list(windows[1]);
+        });
+        const QStringList both{"a.txt", "b.txt"};
+        StarredList::askAgain();
+        list(windows[0]);
+        list(windows[1]);
+        QVERIFY(windows[0].isEmpty() && windows[1].isEmpty());
+        QTRY_VERIFY(windows[0] == both && windows[1] == both);
+        QTest::qWait(900);
+        QCOMPARE(windows[0], both);
+        QCOMPARE(windows[1], both);
+        QCOMPARE(asked.load(), 2);
+        QCOMPARE(answers, 2);
+        // Asked again, they're asked once more, and no more.
+        StarredList::askAgain();
+        list(windows[0]);
+        QTRY_VERIFY(windows[0] == both && windows[1] == both);
+        QTest::qWait(700);
+        QCOMPARE(asked.load(), 4);
+    }
+
+    void starredDoesntListAnswersFromBefore()
+    {
+        // Left before a slow phone answered, and come back to once a file
+        // there is gone: what it said then isn't listed.
+        QTemporaryDir home;
+        QVERIFY(QDir(home.path()).mkpath("phone"));
+        const QStringList paths{home.filePath("phone/gone.txt"), home.filePath("phone/kept.txt")};
+        write(paths[0], "g");
+        write(paths[1], "k");
+        QSemaphore answer;
+        const auto unstick = qScopeGuard([&] { answer.release(10); });
+        StarredList::Options options;
+        options.patience = 50;
+        options.mounts = QList<StarredList::Mount>{{"/", false, false}, {home.filePath("phone"), true, false}};
+        options.before = [&](const QString &) { answer.acquire(); };
+        const auto names = [&] {
+            QStringList list;
+            for (const auto &entry : StarredList::read(paths, {}, options))
+                list << entry.name;
+            return list;
+        };
+        QSignalSpy answered(Stars::instance(), &Stars::answered);
+        StarredList::askAgain();
+        QCOMPARE(names(), QStringList());
+        answer.release(2);
+        QTRY_COMPARE(answered.count(), 1);
+        QVERIFY(QFile::remove(paths[0]));
+        options.patience = 5000;
+        answer.release(2);
+        StarredList::askAgain();
+        QCOMPARE(names(), QStringList({"kept.txt"}));
+        // Come back to while it's still stuck, nothing it said before is
+        // listed, and once it answers it's asked afresh.
+        options.patience = 50;
+        StarredList::askAgain();
+        answer.release(1);
+        QCOMPARE(names(), QStringList());
+        StarredList::askAgain();
+        QVERIFY(QFile::remove(paths[1]));
+        QCOMPARE(names(), QStringList());
+        answer.release(1);
+        QTRY_COMPARE(answered.count(), 2);
+        options.patience = 5000;
+        answer.release(2);
+        QCOMPARE(names(), QStringList());
+        // Unplugged, its answer goes with it.
+        options.mounts = QList<StarredList::Mount>{{"/", false, false}};
+        QCOMPARE(names(), QStringList());
     }
 
     void starredKnowsWhichMountsCanStopAnswering()

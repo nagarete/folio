@@ -19,9 +19,11 @@ namespace {
 // What one slow mount is asked, and has answered so far.
 struct Check {
     QStringList paths;
+    // Which askAgain() it was asked after.
+    quint64 round = 0;
     QVector<FolderModel::Entry> found;
     bool finished = false;
-    // The listing that asked has stopped waiting.
+    // A listing went without it.
     bool late = false;
 };
 
@@ -29,7 +31,8 @@ struct Check {
 struct Checks {
     QMutex mutex;
     QWaitCondition answered;
-    // By mount: the one under way, or a late answer not listed yet.
+    quint64 round = 0;
+    // By mount: the one under way, or the last answer.
     QHash<QString, std::shared_ptr<Check>> byMount;
     QThreadPool threads;
 };
@@ -81,6 +84,11 @@ const StarredList::Mount *mountAt(const QString &path, const QList<StarredList::
 }
 
 } // namespace
+
+void StarredList::askAgain() {
+    QMutexLocker locker(&checks().mutex);
+    ++checks().round;
+}
 
 QThreadPool &StarredList::pool() {
     static QThreadPool *const pool = [] {
@@ -168,20 +176,20 @@ QVector<FolderModel::Entry> StarredList::read(const QStringList &paths, const st
     QHash<QString, std::shared_ptr<Check>> asked;
     {
         QMutexLocker locker(&checks().mutex);
+        // The answers of mounts that are gone, or have nothing starred.
+        checks().byMount.removeIf([&](const auto &it) { return it.value()->finished && !bySlowMount.contains(it.key()); });
         for (auto it = bySlowMount.cbegin(); it != bySlowMount.cend(); ++it) {
             std::shared_ptr<Check> &check = checks().byMount[it.key()];
-            if (check && !check->finished) {
+            const bool current = check && check->round == checks().round && check->paths == it.value();
+            if (current)
                 entries += check->found;
+            if (check && !check->finished)
+                check->late = true;
+            if (current || (check && !check->finished))
                 continue;
-            }
-            // A late answer to the same question is listed rather than asked for again.
-            if (check && check->paths == it.value()) {
-                entries += check->found;
-                checks().byMount.remove(it.key());
-                continue;
-            }
             check = std::make_shared<Check>();
             check->paths = it.value();
+            check->round = checks().round;
             asked.insert(it.key(), check);
             start(check, options.before);
         }
@@ -202,9 +210,7 @@ QVector<FolderModel::Entry> StarredList::read(const QStringList &paths, const st
         while (!it.value()->finished && !deadline.hasExpired() && !stopped())
             checks().answered.wait(&checks().mutex, QDeadlineTimer(qMin<qint64>(50, deadline.remainingTime())));
         entries += it.value()->found;
-        if (it.value()->finished)
-            checks().byMount.remove(it.key());
-        else
+        if (!it.value()->finished)
             it.value()->late = true;
     }
     return entries;

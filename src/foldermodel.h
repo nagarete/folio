@@ -120,6 +120,9 @@ public:
     void classBegin() override;
     void componentComplete() override;
     Q_INVOKABLE void reload();
+    // Lists again what a slow mount has answered since, without asking it
+    // again (see StarredList), as reload() does.
+    void relist();
     Q_INVOKABLE void recount();
     Q_INVOKABLE QVariantMap get(int row) const;
     Q_INVOKABLE int indexOf(const QString &name) const;

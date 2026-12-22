@@ -13,6 +13,8 @@
 #include <QStandardPaths>
 #include <QUrl>
 #include <algorithm>
+#include <map>
+#include <vector>
 #include <qqml.h>
 
 Stars::Stars(const QString &file, QObject *parent)
@@ -139,32 +141,33 @@ QString Stars::toggle(const QStringList &paths) {
 
 // Takes the stars in `starred` along with `moves`. Returns whether any went.
 bool Stars::carry(QStringList &starred, const ItemMoves &moves, Merges &merges) {
-    // Every starred path and the folders it's in, so a move that takes no
-    // star along costs one look.
-    QSet<QString> holding;
-    const auto note = [&](QString path) {
-        while (!path.isEmpty() && !holding.contains(path)) {
-            holding.insert(path);
-            path.truncate(qMax<qsizetype>(0, path.lastIndexOf(QLatin1Char('/'))));
-        }
-    };
+    // Each star's place in the list by its path, sorted, so what's in a
+    // folder is together: a move costs a search, however many are starred.
+    std::map<QString, qsizetype> places;
     for (const QString &path : std::as_const(starred))
-        note(path);
+        places.emplace(path, qsizetype(places.size()));
+    qsizetype last = qsizetype(places.size());
     bool any = false;
     for (const ItemMove &move : moves) {
-        const bool holds = holding.contains(move.from);
+        const auto own = places.find(move.from);
         if (move.kind == ItemMove::Whole) {
-            const QString inside = move.from + QLatin1Char('/');
-            const auto goes = [&](const QString &path) { return path == move.from || path.startsWith(inside); };
-            if (!holds || std::none_of(starred.cbegin(), starred.cend(), goes))
+            if (move.from == move.to)
                 continue;
-            // What was at `to` before isn't there any more.
-            starred.removeAll(move.to);
-            for (QString &path : starred)
-                if (goes(path)) {
-                    path = move.to + path.mid(move.from.size());
-                    note(path);
-                }
+            std::vector<std::pair<QString, qsizetype>> going;
+            if (own != places.end()) {
+                going.emplace_back(move.to, own->second);
+                places.erase(own);
+            }
+            const QString inside = move.from + QLatin1Char('/');
+            for (auto it = places.lower_bound(inside); it != places.end() && it->first.startsWith(inside);
+                 it = places.erase(it))
+                going.emplace_back(move.to + it->first.mid(move.from.size()), it->second);
+            if (going.empty())
+                continue;
+            // What was there before isn't any more.
+            places.erase(move.to);
+            for (const auto &[path, place] : going)
+                places.insert_or_assign(path, place);
             any = true;
             continue;
         }
@@ -174,24 +177,29 @@ bool Stars::carry(QStringList &starred, const ItemMoves &moves, Merges &merges) 
         const auto pair = merging ? std::pair(move.from, move.to) : std::pair(move.to, move.from);
         const bool took = merges.contains(pair);
         const bool stays = merges.take(pair);
-        const qsizetype at = holds && (merging || took) ? starred.indexOf(move.from) : -1;
-        if (at < 0)
+        if (own == places.end() || !(merging || took))
             continue;
-        const bool there = starred.contains(move.to);
         if (merging)
-            merges.insert(pair, there);
+            merges.insert(pair, places.count(move.to) > 0);
         if (!merging && stays) {
-            if (!there)
-                starred << move.to;
-        } else if (there) {
-            starred.removeAt(at);
+            places.emplace(move.to, last++);
         } else {
-            starred[at] = move.to;
+            places.emplace(move.to, own->second);
+            places.erase(own);
         }
-        note(move.to);
         any = true;
     }
-    return any;
+    if (!any)
+        return false;
+    std::vector<std::pair<qsizetype, QString>> order;
+    order.reserve(places.size());
+    for (const auto &[path, place] : places)
+        order.emplace_back(place, path);
+    std::sort(order.begin(), order.end());
+    starred.clear();
+    for (const auto &[place, path] : order)
+        starred << path;
+    return true;
 }
 
 QString Stars::moved(const ItemMoves &moves) {
