@@ -23,6 +23,7 @@
 
 #include "filemanager1.h"
 #include "instance.h"
+#include "launched.h"
 #include "resident.h"
 
 // Runs the event loop as Folio's runs once its last window has closed: it
@@ -5956,6 +5957,16 @@ private slots:
         QCOMPARE(Instance::appId("folio-chooser"), QString("folio-chooser-bench"));
         const auto bad = envGuard("FOLIO_INSTANCE", QByteArray("a.b"));
         QVERIFY(!Instance::valid());
+    }
+
+    void openedAppsGetValidScopeNames()
+    {
+        const auto unset = envGuard("FOLIO_INSTANCE", QByteArray());
+        QCOMPARE(Launched::scopeName(42, "org.gimp.GIMP"), QString("app-folio-org.gimp.GIMP-42.scope"));
+        QCOMPARE(Launched::scopeName(42, "my-app é"), QString("app-folio-my\\x2dapp\\x20\\xc3\\xa9-42.scope"));
+        QCOMPARE(Launched::scopeName(42, ".app"), QString("app-folio-\\x2eapp-42.scope"));
+        // systemd takes names of up to 255 characters.
+        QVERIFY(Launched::scopeName(4194304, QString(300, QChar('-'))).size() <= 255);
     }
 
     void fileManager1NormalizesTrailingSlashesAndRoot()

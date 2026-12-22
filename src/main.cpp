@@ -233,10 +233,9 @@ static std::optional<int> openInResident(const QString &target) {
         const bool launched = Resident::launch(&error);
         // Asked even if that failed: another `folio` may have got there first.
         answer = Resident::openInRunning(folder, select);
-        if (answer == Resident::NotRunning && !launched) {
-            fprintf(stderr, "folio: couldn't start: %s\n", qPrintable(error));
-            return 1;
-        }
+        if (answer == Resident::NotRunning && !launched)
+            fprintf(stderr, "folio: couldn't start one that stays, so this one closes with its window: %s\n",
+                    qPrintable(error));
     }
     if (answer == Resident::Done)
         return 0;

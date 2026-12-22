@@ -1,5 +1,6 @@
 #include "plugins.h"
 #include "mounter.h"
+#include "launched.h"
 #include "translator.h"
 
 #include <QCoreApplication>
@@ -1004,12 +1005,15 @@ void Plugins::act(const Manifest &plugin, const QString &key, const QString &lab
     if (detach) {
         // Started and forgotten: a program with a window of its own.
         QProcess process;
+        qint64 pid = 0;
         Result result;
         // %1 is what was picked: a plugin's action, or its item.
         if (!prepare(process, plugin, command, environment))
             result.error = tr("%1 couldn't be started.").arg(label);
-        else if (!process.startDetached())
+        else if (!process.startDetached(&pid))
             result.error = tr("%1 couldn't be started: %2").arg(label, process.errorString());
+        else
+            Launched::toScope(pid, plugin.id);
         finish(done, result);
         return;
     }

@@ -19,6 +19,7 @@
 #include "chooser.h"
 #include "filemanager1.h"
 #include "instance.h"
+#include "launched.h"
 #include "windows.h"
 
 static const QString kPath = QStringLiteral("/org/omarchy/folio");
@@ -58,6 +59,7 @@ bool Resident::start() {
         return false;
     }
     m_stay.emplace();
+    Launched::useScopes();
     // Whoever has these now (another file manager, a chooser D-Bus started
     // before Folio) keeps them until it quits; then they're Folio's.
     FileManager1::registerOn(m_windows, true);
@@ -182,8 +184,9 @@ bool Resident::launch(QString *error) {
         "systemd-run", "--user", "--quiet", "--collect", "--no-ask-password",
         "--unit=" + Instance::appId("app-folio") + '-' + QString::number(getpid()),
         "--description=Folio", "--service-type=notify",
-        // Apps opened from Folio outlive it, as they do any launcher.
-        "--property=ExitType=cgroup", "--property=TimeoutStartSec=15",
+        // What's still in the unit outlives Folio, as it does any launcher,
+        // and one process running out of memory doesn't end the others.
+        "--property=ExitType=cgroup", "--property=OOMPolicy=continue", "--property=TimeoutStartSec=15",
         "--property=PartOf=graphical-session.target",
     };
     // A test build's crash is for whoever tests it, not the desktop.
@@ -196,6 +199,9 @@ bool Resident::launch(QString *error) {
                              "FOLIO_PLUGINS_PATH"})
         if (qEnvironmentVariableIsSet(name))
             command << QStringLiteral("--setenv=") + name;
+    // The session's own would win over the X display this caller is on.
+    if (!qEnvironmentVariableIsSet("WAYLAND_DISPLAY"))
+        command << "--setenv=WAYLAND_DISPLAY=";
     command << "--" << self().program << "--resident";
 
     std::vector<QByteArray> bytes;
