@@ -31,6 +31,7 @@ Item {
     property bool cursor: false
     // Cut and not yet pasted: drawn in the colour of a disabled menu entry.
     readonly property bool cut: fileOps.cutCount > 0 && fileOps.isCut(path)
+    readonly property bool starred: Stars.revision >= 0 && Stars.has(path)
     // In a column to the left: the folder the next column is showing.
     property bool trail: false
     property bool detailed: false
@@ -178,6 +179,14 @@ Item {
             text: row.name
             color: row.cut ? theme.secondaryForeground : row.current ? theme.accent : theme.foreground
             elide: Text.ElideMiddle
+        }
+        Glyph {
+            objectName: "star"
+            visible: row.starred
+            name: "star"
+            size: 13
+            filled: true
+            color: theme.yellow
         }
         // The size and date columns grow with the text, so the system's text
         // size doesn't push them into the name.

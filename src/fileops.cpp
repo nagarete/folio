@@ -1,6 +1,7 @@
 #include "fileops.h"
 #include "disks.h"
 #include "foldermodel.h"
+#include "launched.h"
 #include "mounter.h"
 #include "notifications.h"
 #include "previewer.h"
@@ -345,6 +346,20 @@ static FileOps::Step identified(FileOps::Step step) {
     step.inode = there ? info.st_ino : 0;
     step.type = there ? info.st_mode & S_IFMT : 0;
     return step;
+}
+
+// Where the items of `steps` went, as each step leaves them: nowhere for a
+// copy, or what's in the trash.
+static ItemMoves movesOf(const QList<FileOps::Step> &steps) {
+    ItemMoves moves;
+    for (const FileOps::Step &step : steps) {
+        if (step.folder && !step.into.isEmpty())
+            moves << (step.gone ? ItemMove{ItemMove::Merged, step.path, step.into}
+                                : ItemMove{ItemMove::Unmerged, step.into, step.path});
+        else if (!step.folder && !step.trash)
+            moves << ItemMove{ItemMove::Whole, step.other, step.path};
+    }
+    return moves;
 }
 
 // Restores an item's modified time without following links. Best-effort: some
@@ -730,6 +745,7 @@ static bool merge(const QString &from, const QString &to, bool move, QString *er
         removed.device = before.st_dev;
         removed.inode = before.st_ino;
         removed.type = before.st_mode & S_IFMT;
+        removed.into = to;
         *steps << removed;
     }
     return true;
@@ -1376,6 +1392,8 @@ struct Outcome {
     QList<FileOps::Step> steps;
     // Undoing, how many changes are left that weren't undone.
     qsizetype left = 0;
+    // Undoing, where items went, even those of a step stopped partway.
+    ItemMoves moves;
 };
 }
 
@@ -1421,6 +1439,8 @@ void FileOps::startTransfer(const QStringList &paths, const QString &folder, Mod
             if (releaseClipboard && result.error.isEmpty() && !job.cancelled
                 && pathsFrom(QGuiApplication::clipboard()->mimeData(), &cut) == paths && cut)
                 QGuiApplication::clipboard()->clear();
+            // Whatever its first item did, a drop moves those on this drive.
+            tellMoved(movesOf(result.steps));
             if (!result.steps.isEmpty())
                 remember({duplicating ? Duplicating : moving ? Moving : Copying, name, int(result.made.size()),
                           result.steps});
@@ -2362,6 +2382,7 @@ QString FileOps::rename(const QString &path, const QString &name) {
                       }
                       remember({Renaming, QFileInfo(path).fileName(), 1, {result.step}});
                       emit renamed(path, destination);
+                      tellMoved({{ItemMove::Whole, path, destination}});
                       emit done(QFileInfo(path).absolutePath(), clean);
                   });
         return {};
@@ -2376,6 +2397,7 @@ QString FileOps::rename(const QString &path, const QString &name) {
                                   : tr("Couldn't rename %1.").arg(info.fileName());
     remember({Renaming, info.fileName(), 1, {identified({false, destination, path})}});
     emit renamed(path, destination);
+    tellMoved({{ItemMove::Whole, path, destination}});
     emit done(info.absolutePath(), clean);
     return {};
 }
@@ -2640,6 +2662,11 @@ static bool flip(FileOps::Step &step, QString *error, FileOps::Job *job, QList<F
     return true;
 }
 
+void FileOps::tellMoved(const ItemMoves &moves) {
+    if (!moves.isEmpty())
+        emit moved(moves);
+}
+
 void FileOps::undo() {
     step(true);
 }
@@ -2674,9 +2701,11 @@ void FileOps::step(bool undoing) {
             result.left = steps.size();
             QList<Step> moved;
             while (result.left > 0 && !job.cancelled && flip(steps[result.left - 1], &result.error, &job, &moved)) {
+                result.moves << movesOf({steps[result.left - 1]});
                 --result.left;
                 ++job.done;
             }
+            result.moves << movesOf(moved);
             // What went back into a folder made again changed it.
             for (qsizetype i = result.left; i < steps.size(); ++i)
                 if (steps[i].folder && !steps[i].gone)
@@ -2711,6 +2740,7 @@ void FileOps::step(bool undoing) {
                 sayStopped(job);
             else
                 emit notice(didMessage(change, undoing));
+            tellMoved(result.moves);
             // A rename undone or redone moves the item back or on again;
             // each flipped step is now at `path`, from `other`.
             if (change.kind == Renaming)
@@ -2894,6 +2924,13 @@ static GAppInfo *defaultAppInfo(const QString &mime) {
     return app;
 }
 
+// GIO started `app`; one that D-Bus started instead has no pid here.
+static void appLaunched(GAppLaunchContext *, GAppInfo *app, GVariant *details, gpointer) {
+    gint32 pid = 0;
+    if (details && g_variant_lookup(details, "pid", "i", &pid))
+        Launched::toScope(pid, QString::fromUtf8(g_app_info_get_id(app)).remove(".desktop"));
+}
+
 // Launches desktop app `appId` with `path`; returns empty on success (or
 // `missing` if `appId` isn't found), or a sentence saying why launch failed.
 static QString launchDesktopApp(const QString &path, const QString &appId, const QString &missing = {}) {
@@ -2903,13 +2940,16 @@ static QString launchDesktopApp(const QString &path, const QString &appId, const
     GList *files = g_list_append(nullptr, g_file_new_for_path(QFile::encodeName(path).constData()));
     GError *error = nullptr;
     QString problem;
-    if (!g_app_info_launch(G_APP_INFO(app), files, nullptr, &error))
+    GAppLaunchContext *context = g_app_launch_context_new();
+    g_signal_connect(context, "launched", G_CALLBACK(appLaunched), nullptr);
+    if (!g_app_info_launch(G_APP_INFO(app), files, context, &error))
         problem = FileOps::tr("Couldn't open %1 with %2: %3")
                       .arg(QFileInfo(path).fileName(), QString::fromUtf8(g_app_info_get_name(G_APP_INFO(app))),
                            QString::fromUtf8(error ? error->message : ""));
     if (error)
         g_error_free(error);
     g_list_free_full(files, g_object_unref);
+    g_object_unref(context);
     g_object_unref(app);
     if (problem.isEmpty())
         FolderModel::recordRecentAsync(path);
@@ -3080,7 +3120,10 @@ void FileOps::setDefaultApp(const QString &path, const QString &appId) {
 
 void FileOps::openTerminal(const QString &folder) {
     // xdg-terminal-exec starts the terminal Omarchy is set up with.
-    if (!QProcess::startDetached("xdg-terminal-exec", {"--dir=" + folder}, folder))
+    qint64 pid = 0;
+    if (QProcess::startDetached("xdg-terminal-exec", {"--dir=" + folder}, folder, &pid))
+        Launched::toScope(pid, "terminal");
+    else
         emit failed(tr("Couldn't start a terminal: xdg-terminal-exec isn't installed."));
 }
 

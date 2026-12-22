@@ -1,5 +1,7 @@
 #include "test_helpers.h"
 
+#include <QElapsedTimer>
+#include <QSemaphore>
 #include <QDBusArgument>
 #include <QDBusConnection>
 #include <QDBusMessage>
@@ -257,7 +259,7 @@ private slots:
         QStringList icons;
         for (const QVariant &place : places.places())
             icons << place.toMap().value("icon").toString();
-        QCOMPARE(icons.mid(icons.size() - 3), QStringList({"recent", "network", "trash"}));
+        QCOMPARE(icons.mid(icons.size() - 3), QStringList({"star", "network", "trash"}));
         Backend backend(home.path());
         backend.setPlaces(&places);
         places.network()->remember("sftp://studio/");
@@ -459,7 +461,7 @@ private slots:
         QVERIFY(QString::fromUtf8(g_mount_operation_get_domain(operation)).isEmpty());
     }
 
-    void placesLeadWithHomeRecentsNetworkAndTrash()
+    void placesLeadWithFoliosOwn()
     {
         // Home is one row, however many folders are in it, whatever an
         // older Folio left in its list of folders hidden from Home.
@@ -475,7 +477,7 @@ private slots:
             QStringList icons;
             for (const QVariant &place : places.places())
                 icons << place.toMap().value("icon").toString();
-            QCOMPARE(icons, QStringList({"home", "recent", "network", "trash"}));
+            QCOMPARE(icons, QStringList({"home", "recent", "star", "network", "trash"}));
             QCOMPARE(places.places().first().toMap().value("path").toString(), home.path());
             QVERIFY(places.pinned().isEmpty());
         }
@@ -932,6 +934,287 @@ private slots:
         QCOMPARE(Mounter::folderFor("smb://nas/share"), QString());
     }
 
+    void starsAreKeptAndFollowWhatMoves()
+    {
+        QTemporaryDir data, home;
+        const QString file = data.filePath("folio/starred.json");
+        const QString plan = home.filePath("Work/my plan #1 100%.txt"), notes = home.filePath("notes.txt");
+        QVERIFY(QDir(home.path()).mkpath("Work"));
+        write(plan, "plan");
+        write(notes, "notes");
+        Stars stars(file);
+        QSignalSpy changed(&stars, &Stars::changed);
+        QCOMPARE(stars.toggle({plan}), QString());
+        QVERIFY(stars.has(plan) && !stars.has(notes));
+        QCOMPARE(changed.count(), 1);
+        // Another Folio has them too, now and as they change.
+        Stars other(file);
+        QVERIFY(other.has(plan));
+        // Some starred, the rest are too; all starred, they're all let go.
+        QCOMPARE(stars.toggle({plan, notes}), QString());
+        QVERIFY(stars.hasAll({plan, notes}));
+        QTRY_VERIFY(other.has(notes));
+        QCOMPARE(other.toggle({plan, notes}), QString());
+        QTRY_VERIFY(!stars.has(plan) && !stars.has(notes));
+
+        // Renamed or moved, an item takes its star along, and a folder
+        // those of what's in it.
+        QCOMPARE(stars.toggle({plan, home.filePath("Work")}), QString());
+        QCOMPARE(stars.moved({{ItemMove::Whole, home.filePath("Work"), home.filePath("Projects")}}), QString());
+        QCOMPARE(Stars::read(file), QStringList({home.filePath("Projects/my plan #1 100%.txt"), home.filePath("Projects")}));
+        QVERIFY(!stars.has(plan));
+        // Not one that only starts with the same name.
+        QCOMPARE(stars.moved({{ItemMove::Whole, home.filePath("Proj"), home.filePath("Else")}}), QString());
+        QVERIFY(stars.has(home.filePath("Projects")));
+
+        // A file that can't be understood is never written over.
+        write(file, "{not json");
+        QVERIFY(!stars.toggle({notes}).isEmpty());
+        // Nor does a star that couldn't follow its file go unsaid.
+        QVERIFY(!stars.moved({{ItemMove::Whole, home.filePath("Projects"), home.filePath("Else")}}).isEmpty());
+        QCOMPARE(stars.moved({{ItemMove::Whole, notes, home.filePath("Else")}}), QString());
+        QFile kept(file);
+        QVERIFY(kept.open(QIODevice::ReadOnly));
+        QCOMPARE(kept.readAll(), QByteArray("{not json"));
+    }
+
+    void starsFromAnotherFolioFollowToo()
+    {
+        // Both start before there's a folder to keep stars in.
+        QTemporaryDir data;
+        const QString file = data.filePath("share/folio/starred.json");
+        Stars one(file), other(file);
+        QCOMPARE(other.toggle({"/tmp/a.txt"}), QString());
+        // Renamed here before this one has heard of the star.
+        QCOMPARE(one.moved({{ItemMove::Whole, "/tmp/a.txt", "/tmp/b.txt"}}), QString());
+        QCOMPARE(Stars::read(file), QStringList({"/tmp/b.txt"}));
+        QTRY_VERIFY(other.has("/tmp/b.txt") && !other.has("/tmp/a.txt"));
+        QCOMPARE(other.toggle({"/tmp/c.txt"}), QString());
+        QTRY_VERIFY(one.has("/tmp/c.txt"));
+    }
+
+    void manyStarsMoveInOneWrite()
+    {
+        QTemporaryDir data;
+        Stars stars(data.filePath("starred.json"));
+        QStringList paths, gone;
+        ItemMoves moves;
+        for (int i = 0; i < 20000; ++i) {
+            paths << QStringLiteral("/tmp/from/%1").arg(i);
+            gone << QStringLiteral("/tmp/to/%1").arg(i);
+            moves << ItemMove{ItemMove::Whole, paths.last(), gone.last()};
+        }
+        QCOMPARE(stars.toggle(paths), QString());
+        QSignalSpy changed(&stars, &Stars::changed);
+        QElapsedTimer timer;
+        timer.start();
+        QCOMPARE(stars.moved(moves), QString());
+        // A fraction of a second: looking through every star for each took 7.
+        qInfo() << "moved 20000 stars in" << timer.elapsed() << "ms";
+        QVERIFY(timer.elapsed() < 3000);
+        QCOMPARE(changed.count(), 1);
+        // In the order they were starred.
+        QCOMPARE(Stars::read(data.filePath("starred.json")), gone);
+        QVERIFY(stars.hasAll(gone) && !stars.has(paths.first()));
+    }
+
+    void starredDoesntWaitOnAMountThatWontAnswer()
+    {
+        QTemporaryDir home;
+        QVERIFY(QDir(home.path()).mkpath("server") && QDir(home.path()).mkpath("phone"));
+        const QString here = home.filePath("here.txt"), far = home.filePath("server/far.txt");
+        const QString phone = home.filePath("phone/song.mp3"), link = home.filePath("link");
+        write(here, "h");
+        write(far, "f");
+        write(phone, "p");
+        QVERIFY(QFile::link(home.filePath("server"), link));
+        QSemaphore answer;
+        const auto unstick = qScopeGuard([&] { answer.release(10); });
+        std::atomic<int> asked = 0;
+        StarredList::Options options;
+        options.patience = 1500;
+        options.mounts = QList<StarredList::Mount>{{"/", false, false}, {home.filePath("server"), true, false},
+                                                   {home.filePath("phone"), true, false}};
+        options.before = [&, server = home.filePath("server/")](const QString &path) {
+            if (path.startsWith(server) || path.contains("/link/")) {
+                ++asked;
+                answer.acquire();
+            }
+        };
+        const auto names = [&] {
+            QStringList list;
+            for (const auto &entry : StarredList::read({far, here, phone, link + "/far.txt"}, {}, options))
+                list << entry.name;
+            list.sort();
+            return list;
+        };
+        QElapsedTimer timer;
+        timer.start();
+        QCOMPARE(names(), QStringList({"here.txt", "song.mp3"}));
+        QVERIFY(timer.elapsed() < 10000);
+        // Still stuck, it isn't asked again, nor waited for.
+        timer.restart();
+        QCOMPARE(names(), QStringList({"here.txt", "song.mp3"}));
+        QVERIFY(timer.elapsed() < 1400);
+        QCOMPARE(asked.load(), 1);
+        // Answering at last, it says so, and what it said is listed.
+        QSignalSpy answered(Stars::instance(), &Stars::answered);
+        answer.release(2);
+        QTRY_COMPARE(answered.count(), 1);
+        QCOMPARE(names(), QStringList({"far.txt", "far.txt", "here.txt", "song.mp3"}));
+        QCOMPARE(asked.load(), 2);
+    }
+
+    void starredAsksASlowMountOnceForEachReload()
+    {
+        // Two phones answer after Starred has stopped waiting, one after the
+        // other, with two windows on it: both end with everything, and
+        // neither phone is asked again for having answered.
+        QTemporaryDir home;
+        QVERIFY(QDir(home.path()).mkpath("one") && QDir(home.path()).mkpath("two"));
+        const QStringList paths{home.filePath("one/a.txt"), home.filePath("two/b.txt")};
+        write(paths[0], "a");
+        write(paths[1], "b");
+        std::atomic<int> asked = 0;
+        StarredList::Options options;
+        options.patience = 100;
+        options.mounts = QList<StarredList::Mount>{{"/", false, false}, {home.filePath("one"), true, false},
+                                                   {home.filePath("two"), true, false}};
+        options.before = [&](const QString &path) {
+            ++asked;
+            QThread::msleep(path == paths[0] ? 300 : 500);
+        };
+        QStringList windows[2];
+        const auto list = [&](QStringList &window) {
+            window.clear();
+            for (const auto &entry : StarredList::read(paths, {}, options))
+                window << entry.name;
+            window.sort();
+        };
+        QObject context;
+        int answers = 0;
+        connect(Stars::instance(), &Stars::answered, &context, [&] {
+            ++answers;
+            list(windows[0]);
+            list(windows[1]);
+        });
+        const QStringList both{"a.txt", "b.txt"};
+        StarredList::askAgain();
+        list(windows[0]);
+        list(windows[1]);
+        QVERIFY(windows[0].isEmpty() && windows[1].isEmpty());
+        QTRY_VERIFY(windows[0] == both && windows[1] == both);
+        QTest::qWait(900);
+        QCOMPARE(windows[0], both);
+        QCOMPARE(windows[1], both);
+        QCOMPARE(asked.load(), 2);
+        QCOMPARE(answers, 2);
+        // Asked again, they're asked once more, and no more.
+        StarredList::askAgain();
+        list(windows[0]);
+        QTRY_VERIFY(windows[0] == both && windows[1] == both);
+        QTest::qWait(700);
+        QCOMPARE(asked.load(), 4);
+    }
+
+    void starredDoesntListAnswersFromBefore()
+    {
+        // Left before a slow phone answered, and come back to once a file
+        // there is gone: what it said then isn't listed.
+        QTemporaryDir home;
+        QVERIFY(QDir(home.path()).mkpath("phone"));
+        const QStringList paths{home.filePath("phone/gone.txt"), home.filePath("phone/kept.txt")};
+        write(paths[0], "g");
+        write(paths[1], "k");
+        QSemaphore answer;
+        const auto unstick = qScopeGuard([&] { answer.release(10); });
+        StarredList::Options options;
+        options.patience = 50;
+        options.mounts = QList<StarredList::Mount>{{"/", false, false}, {home.filePath("phone"), true, false}};
+        options.before = [&](const QString &) { answer.acquire(); };
+        const auto names = [&] {
+            QStringList list;
+            for (const auto &entry : StarredList::read(paths, {}, options))
+                list << entry.name;
+            return list;
+        };
+        QSignalSpy answered(Stars::instance(), &Stars::answered);
+        StarredList::askAgain();
+        QCOMPARE(names(), QStringList());
+        answer.release(2);
+        QTRY_COMPARE(answered.count(), 1);
+        QVERIFY(QFile::remove(paths[0]));
+        options.patience = 5000;
+        answer.release(2);
+        StarredList::askAgain();
+        QCOMPARE(names(), QStringList({"kept.txt"}));
+        // Come back to while it's still stuck, nothing it said before is
+        // listed, and once it answers it's asked afresh.
+        options.patience = 50;
+        StarredList::askAgain();
+        answer.release(1);
+        QCOMPARE(names(), QStringList());
+        StarredList::askAgain();
+        QVERIFY(QFile::remove(paths[1]));
+        QCOMPARE(names(), QStringList());
+        answer.release(1);
+        QTRY_COMPARE(answered.count(), 2);
+        options.patience = 5000;
+        answer.release(2);
+        QCOMPARE(names(), QStringList());
+        // Unplugged, its answer goes with it.
+        options.mounts = QList<StarredList::Mount>{{"/", false, false}};
+        QCOMPARE(names(), QStringList());
+    }
+
+    void starredKnowsWhichMountsCanStopAnswering()
+    {
+        const auto mounts = StarredList::parseMounts(
+            "22 1 0:20 / / rw shared:1 - btrfs /dev/sda2 rw\n"
+            "30 22 0:44 / /mnt/my\\040nas rw - cifs //nas/films rw\n"
+            "31 22 0:45 / /run/user/1000/gvfs rw - fuse.gvfsd-fuse gvfsd-fuse rw\n"
+            "32 22 0:46 / /auto rw - autofs systemd-1 rw\n"
+            "33 32 8:1 / /auto rw - ext4 /dev/sdb1 rw\n"
+            "34 22 8:2 / /run/media/stick rw - fuseblk /dev/sdc1 rw\n");
+        QCOMPARE(mounts.size(), 6);
+        const auto on = [&](const QString &path) { return StarredList::slowMountOf(path, mounts); };
+        QCOMPARE(on("/mnt/my nas/a/b.mkv"), QString("/mnt/my nas"));
+        QCOMPARE(on("/mnt/my nas 2/b.mkv"), QString());
+        // Each server or phone GVfs has is one of its own.
+        QCOMPARE(on("/run/user/1000/gvfs/mtp:host=Phone/DCIM/a.jpg"), QString("/run/user/1000/gvfs/mtp:host=Phone"));
+        QCOMPARE(on("/auto/a"), QString());
+        QCOMPARE(on("/run/media/stick/a"), QString());
+        QCOMPARE(on("/home/a"), QString());
+    }
+
+    void starredListsOnlyWhatsThere()
+    {
+        QTemporaryDir data, home;
+        const QString file = data.filePath("starred.json");
+        QVERIFY(QDir(home.path()).mkpath("stick/Photos"));
+        write(home.filePath("b.txt"), "b");
+        write(home.filePath("stick/a.txt"), "a");
+        write(home.filePath(".hidden"), "h");
+        Stars stars(file);
+        QCOMPARE(stars.toggle({home.filePath("b.txt"), home.filePath("stick/a.txt"), home.filePath("stick/Photos"),
+                               home.filePath(".hidden")}), QString());
+        const auto names = [&](bool hidden = false) {
+            QStringList list;
+            for (const auto &entry : FolderModel::listStarred(file, hidden, "name"))
+                list << entry.name;
+            return list;
+        };
+        QCOMPARE(names(), QStringList({"a.txt", "b.txt", "Photos"}));
+        QCOMPARE(names(true).size(), 4);
+        // Unplugged, a drive's are out of the list, still starred, and back
+        // with it.
+        QVERIFY(QDir(home.path()).rename("stick", "away"));
+        QCOMPARE(names(), QStringList({"b.txt"}));
+        QVERIFY(stars.has(home.filePath("stick/a.txt")));
+        QVERIFY(QDir(home.path()).rename("away", "stick"));
+        QCOMPARE(names(), QStringList({"a.txt", "b.txt", "Photos"}));
+    }
+
     void sidebarReordersPinsWithMouseAndKeyboard()
     {
         QTemporaryDir home;
@@ -1025,7 +1308,7 @@ private slots:
 
         // Vertical pin drags still work when the sidebar is scrollable, and
         // drops inside the sidebar's horizontal margin still hit the pin.
-        root->setProperty("sidebarHeight", 290);
+        root->setProperty("sidebarHeight", 325);
         QTRY_VERIFY(flick->property("contentHeight").toReal() > flick->height());
         QTRY_VERIFY(position("First").y() < position("Third").y());
         const QPoint thirdMargin(4, position("Third").y());

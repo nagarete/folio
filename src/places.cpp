@@ -134,6 +134,7 @@ Places::Places(const QString &home, QObject *parent)
     // its icon, so a language switch renames them at once.
     m_places = {QVariantMap{{"icon", "home"}, {"path", QDir::cleanPath(m_home)}},
                 QVariantMap{{"icon", "recent"}, {"path", FolderModel::recentPath()}},
+                QVariantMap{{"icon", "star"}, {"path", FolderModel::starredPath()}},
                 QVariantMap{{"icon", "network"}, {"path", FolderModel::networkPath()}},
                 QVariantMap{{"icon", "trash"}, {"path", QDir::cleanPath(FileOps::homeTrash() + "/files")}}};
     m_poll.setInterval(15000);
@@ -164,6 +165,20 @@ void Places::refresh() {
     refreshDevices();
     if (m_pinned != pinned)
         emit changed();
+}
+
+void Places::rest() {
+    m_resting = true;
+    m_poll.stop();
+}
+
+void Places::wake() {
+    if (!std::exchange(m_resting, false))
+        return;
+    if (m_realHome)
+        m_poll.start();
+    // Once the window waking it is on its way to the screen.
+    QTimer::singleShot(0, this, &Places::refresh);
 }
 
 QString Places::userDirectory(int location, const QString &fallback) const {

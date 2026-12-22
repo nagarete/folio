@@ -76,6 +76,7 @@ Item {
         case "executable": return box(3, 4, 18, 16, r) + "M7 10l3 2.5L7 15M12 15h5"
         case "home": return "M3 11l9-7 9 7M5.5 9.5V20h13V9.5M10 20v-6h4v6"
         case "recent": return circle(12, 12, 9) + "M12 7v5l3 2"
+        case "star": return "M12 3.5l2.6 5.4 5.9.8-4.3 4.1 1 5.9-5.2-2.8-5.2 2.8 1-5.9-4.3-4.1 5.9-.8z"
         case "trash": return "M4 7h16M9 7V4h6v3M6 7l1 13h10l1-13"
         case "drive": return box(3, 6, 18, 12, r) + "M7 14h2"
         case "phone": return box(6, 3, 12, 18, r) + "M11 18h2"

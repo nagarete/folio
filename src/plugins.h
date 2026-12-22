@@ -120,6 +120,10 @@ public:
 
     // Reads the plugins again and polls every one, as F5 does.
     Q_INVOKABLE void refresh();
+    // While no window is open nothing is polled. Waking reads the plugins and
+    // asks them all again, as starting Folio does.
+    void rest();
+    void wake();
     // Folio's language changed: the plugins' text follows, without polling.
     void setLanguage(const QString &language);
 
@@ -257,6 +261,7 @@ private:
     quint64 m_reading = 0;
     // The next reading polls every plugin, not just new ones (F5).
     bool m_pollAll = false;
+    bool m_resting = false;
 };
 
 // A plugin's SVG icon in one color, drawn by its shape whatever colors it

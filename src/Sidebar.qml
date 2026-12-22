@@ -4,7 +4,7 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import "Format.js" as Format
 
-// Home, Recents and Trash, pinned folders, drives and plugins' sections. The one holding the current folder stays lit while you
+// Home, Recents, Starred and Trash, pinned folders, drives and plugins' sections. The one holding the current folder stays lit while you
 // dig into it, so you always know which root you're under.
 Rectangle {
     id: sidebar
@@ -85,6 +85,7 @@ Rectangle {
         switch (icon) {
         case "home": return qsTr("Home")
         case "recent": return qsTr("Recents")
+        case "star": return qsTr("Starred")
         case "network": return qsTr("Network")
         case "trash": return qsTr("Trash")
         }

@@ -28,9 +28,11 @@ in, or Folio won't run it.
 
 The folder's name is the plugin's id: lowercase letters, digits and dashes,
 starting with a letter or digit (`tailscale`, `my-nas`). Folio reads the
-plugins when it starts and again on F5. To try plugins from a checkout, set
-`FOLIO_PLUGINS_PATH` to a folder of plugin folders; Folio then reads it in
-place of `/usr/share/folio/plugins` (the user's folder still wins).
+plugins when its first window opens and again on F5, and polls them only while
+a window is open. To try plugins from a checkout, run `folio --quit`, then
+`folio` with `FOLIO_PLUGINS_PATH` set to a folder of plugin folders; Folio
+then reads it in place of `/usr/share/folio/plugins` (the user's folder still
+wins).
 
 ## A complete example
 

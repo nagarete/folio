@@ -40,6 +40,8 @@
 #include "notifications.h"
 #include "places.h"
 #include "plugins.h"
+#include "starredlist.h"
+#include "stars.h"
 #include "theme.h"
 #include "thumbnails.h"
 #include "translator.h"
@@ -704,6 +706,7 @@ protected slots:
         qmlRegisterType<HeldDrag>("Folio", 1, 0, "HeldDrag");
         qmlRegisterType<Inspection>("Folio", 1, 0, "Inspection");
         InputMode::registerQml();
+        Stars::registerQml();
         // Capture host state once and isolate XDG_CONFIG_HOME before any test
         // can construct Theme, Translator, or QSettings.
         initialXdgConfigHome = qgetenv("XDG_CONFIG_HOME");

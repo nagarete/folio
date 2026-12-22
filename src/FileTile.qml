@@ -33,6 +33,7 @@ Item {
     // Cut and not yet pasted: its picture faded and its name in the colour of
     // a disabled menu entry.
     readonly property bool cut: fileOps.cutCount > 0 && fileOps.isCut(path)
+    readonly property bool starred: Stars.revision >= 0 && Stars.has(path)
     // Pointer hover only shows during mouse navigation; the keyboard cursor
     // frame only shows during keyboard navigation.
     readonly property bool pointerHovered: hover.hovered && InputMode.pointer
@@ -86,6 +87,21 @@ Item {
             Loader {
                 anchors.fill: parent
                 sourceComponent: tile.isDir ? folderArt : tile.kind === "item" ? itemArt : fileArt
+            }
+            // Starred, over the picture's corner, on a backing that keeps it
+            // plain over any thumbnail.
+            Loader {
+                objectName: "star"
+                anchors.top: parent.top
+                anchors.right: parent.right
+                anchors.margins: 6
+                active: tile.starred
+                sourceComponent: Rectangle {
+                    width: 22; height: 22
+                    radius: Math.min(4, theme.radius)
+                    color: Qt.alpha(theme.darkBackground, 0.75)
+                    Glyph { anchors.centerIn: parent; name: "star"; size: 14; scaled: false; filled: true; color: theme.yellow }
+                }
             }
 
         }

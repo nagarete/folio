@@ -13,7 +13,12 @@
 #include <QUrl>
 #include <cstdio>
 #include <cstring>
+#include <malloc.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "chooser.h"
@@ -23,10 +28,13 @@
 #include "helddrag.h"
 #include "inputmode.h"
 #include "inspection.h"
+#include "instance.h"
 #include "kineticscroll.h"
 #include "places.h"
 #include "plugins.h"
+#include "stars.h"
 #include "previewer.h"
+#include "resident.h"
 #include "theme.h"
 #include "thumbnails.h"
 #include "translator.h"
@@ -46,7 +54,8 @@ static void printUsage(FILE *out) {
             "       folio chooser\n"
             "\n"
             "Options:\n"
-            "  -h, --help    Show this help and exit\n",
+            "  -h, --help    Show this help and exit\n"
+            "  --quit        Close Folio's windows and end the Folio that stays running\n",
             kPreviewSynopsis);
 }
 
@@ -152,6 +161,92 @@ static PreQtArgs parsePreQtArgs(int argc, char *argv[]) {
     return result;
 }
 
+// What a plain `folio [PATH]` or `folio --quit` asks for. Null for anything
+// with an option more: a subcommand, or Qt's own flags, which are for a Folio
+// that runs by itself.
+struct Request {
+    bool quit = false;
+    QString target;
+};
+static std::optional<Request> plainRequest(int argc, char *argv[]) {
+    Request request;
+    bool endOfOptions = false;
+    for (int i = 1; i < argc; ++i) {
+        const QString arg = QString::fromLocal8Bit(argv[i]);
+        if (i == 1 && (arg == "chooser" || arg == "preview"))
+            return {};
+        if (!endOfOptions && arg == "--")
+            endOfOptions = true;
+        else if (!endOfOptions && arg == "--quit")
+            request.quit = true;
+        else if (!endOfOptions && isOption(arg))
+            return {};
+        else if (request.target.isEmpty())
+            request.target = arg;
+    }
+    return request;
+}
+
+// Whether windows go to the desktop, where a Folio can stay for the next one.
+// Drawing offscreen, say, it runs by itself.
+static bool onDesktop() {
+    const QByteArray platform = qgetenv("QT_QPA_PLATFORM");
+    return platform.isEmpty() || platform.startsWith("wayland") || platform.startsWith("xcb");
+}
+
+// Whether there's a display to open a window on. Without one Qt aborts, core
+// dump and all, so it's looked for first. An X display is taken at its word.
+static bool hasDisplay() {
+    const QByteArray platform = qgetenv("QT_QPA_PLATFORM");
+    if (!qEnvironmentVariableIsEmpty("DISPLAY") && (platform.isEmpty() || platform.contains("xcb")))
+        return true;
+    QByteArray path = qgetenv("WAYLAND_DISPLAY");
+    if (path.isEmpty())
+        return false;
+    if (!path.startsWith('/'))
+        path = qgetenv("XDG_RUNTIME_DIR") + '/' + path;
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    if (size_t(path.size()) >= sizeof(address.sun_path))
+        return false;
+    std::memcpy(address.sun_path, path.constData(), size_t(path.size()));
+    const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    const bool connected = fd >= 0 && connect(fd, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) == 0;
+    if (fd >= 0)
+        close(fd);
+    return connected;
+}
+
+// `folio [PATH]` on the desktop: the exit code once the window is open, or
+// won't be; null when this process should open one itself.
+static std::optional<int> openInResident(const QString &target) {
+    if (!hasDisplay()) {
+        fprintf(stderr, "folio: no display to open a window on\n");
+        return 1;
+    }
+    QString select, error;
+    const QString folder = Windows::startPath(target, &select);
+    Resident::Answer answer = Resident::openInRunning(folder, select);
+    // One replaced on disk leaves as it refuses: it's then not running.
+    if (answer == Resident::Refused)
+        answer = Resident::openInRunning(folder, select);
+    if (answer == Resident::NotRunning && Resident::canLaunch()) {
+        const bool launched = Resident::launch(&error);
+        // Asked even if that failed: another `folio` may have got there first.
+        answer = Resident::openInRunning(folder, select);
+        if (answer == Resident::NotRunning && !launched)
+            fprintf(stderr, "folio: couldn't start one that stays, so this one closes with its window: %s\n",
+                    qPrintable(error));
+    }
+    if (answer == Resident::Done)
+        return 0;
+    if (answer == Resident::Stuck) {
+        fprintf(stderr, "folio: the running Folio isn't responding\n");
+        return 1;
+    }
+    return {};
+}
+
 static void setUp(QGuiApplication &app) {
     app.setApplicationName("folio");
     // Settings (the chosen view) go to ~/.config/folio/folio.conf.
@@ -166,6 +261,7 @@ static void setUp(QGuiApplication &app) {
     // What Properties reads of the items it shows.
     qmlRegisterType<Inspection>("Folio", 1, 0, "Inspection");
     InputMode::registerQml();
+    Stars::registerQml();
 }
 
 // `folio preview [--hidden] [--folders-first] [--sort name|kind|modified|oldest|size] [--follow] FILE`:
@@ -281,6 +377,7 @@ struct Session {
     Plugins plugins;
     QQmlEngine engine;
     Windows windows;
+    QTimer tidy;
 
     Session() : plugins(translator.language()), windows(&engine, &plugins, &places) {
         // Installed before anything is translated, and every qsTr() binding is
@@ -296,6 +393,28 @@ struct Session {
         engine.rootContext()->setContextProperty("theme", &theme);
         engine.rootContext()->setContextProperty("places", &places);
         engine.rootContext()->setContextProperty("plugins", &plugins);
+        // Folio can stay with no window open: it then runs nothing, and works
+        // in home, not in a folder whose drive it would keep from unmounting.
+        QObject::connect(&windows, &Windows::opened, &windows, [this] {
+            places.wake();
+            plugins.wake();
+        });
+        QObject::connect(&windows, &Windows::emptied, &windows, [this] {
+            places.rest();
+            plugins.rest();
+            QDir::setCurrent(QDir::homePath());
+        });
+        // What closed windows freed goes back to the system, once whoever
+        // closes a few windows or opens the next is done.
+        tidy.setSingleShot(true);
+        tidy.setInterval(2000);
+        QObject::connect(&windows, &Windows::closed, &tidy, qOverload<>(&QTimer::start));
+        QObject::connect(&tidy, &QTimer::timeout, &windows, [this] {
+            engine.collectGarbage();
+#ifdef __GLIBC__
+            malloc_trim(0);
+#endif
+        });
     }
 };
 
@@ -308,6 +427,36 @@ int main(int argc, char *argv[]) {
     PreQtArgs preQt = parsePreQtArgs(argc, argv);
     if (preQt.helpExit >= 0)
         return preQt.helpExit;
+    if (!Instance::valid()) {
+        fprintf(stderr, "folio: FOLIO_INSTANCE must be a word of letters, digits and _\n");
+        return 1;
+    }
+
+    // A Folio that's running opens the window in a fraction of the time it
+    // takes to start one, QGuiApplication alone included, so it's asked
+    // first. Without one, the Folio started for this window stays for the
+    // next.
+    if (const auto request = plainRequest(argc, argv)) {
+        if (request->quit) {
+            const Resident::Answer answer = Resident::quitRunning();
+            if (answer == Resident::Done || answer == Resident::NotRunning)
+                return 0;
+            fprintf(stderr, "folio: the running Folio isn't responding\n");
+            return 1;
+        }
+        if (onDesktop())
+            if (const auto exitCode = openInResident(request->target))
+                return *exitCode;
+    }
+
+#ifdef __GLIBC__
+    // Each window draws in a thread of its own, and glibc gives each new
+    // thread its own heap, keeping what's freed there: megabytes a window,
+    // which add up in a Folio that stays. Two heaps are enough. Set before
+    // QGuiApplication starts the first thread.
+    if (argc > 1 && (qstrcmp(argv[1], "--resident") == 0 || qstrcmp(argv[1], "--file-manager-service") == 0))
+        mallopt(M_ARENA_MAX, 2);
+#endif
 
     // Folio sets its own style, fonts and colors; the session's platform theme
     // (qtengine on Omarchy) would only add KF6 libraries and a portal read.
@@ -337,6 +486,7 @@ int main(int argc, char *argv[]) {
         return preview(app);
 
     bool fileManagerService = false;
+    bool resident = false;
     QString target;
     bool endOfOptions = false;
     for (int i = chooser ? 1 : 0; i < args.size(); ++i) {
@@ -354,6 +504,11 @@ int main(int argc, char *argv[]) {
                 fileManagerService = true;
                 continue;
             }
+            // How Folio starts itself to stay (see Resident::launch).
+            if (!chooser && arg == "--resident") {
+                resident = true;
+                continue;
+            }
             if (isOption(arg)) {
                 fprintf(stderr, "folio: unknown option: %s\n", qPrintable(arg));
                 printUsage(stderr);
@@ -366,10 +521,7 @@ int main(int argc, char *argv[]) {
 
     setUp(app);
 
-    // Matches the window to folio.desktop, so the compositor (Wayland app_id)
-    // and the launcher pick up the installed icon. A chooser's windows have
-    // their own, so a window rule can float them.
-    app.setDesktopFileName(chooser ? "folio-chooser" : "folio");
+    app.setDesktopFileName(Instance::appId(chooser ? "folio-chooser" : "folio"));
 
     std::unique_ptr<Session> session;
     const auto ensureSession = [&]() -> Windows * {
@@ -389,14 +541,26 @@ int main(int argc, char *argv[]) {
     }
 
     Windows *windows = ensureSession();
+    Resident residence(windows);
+    const bool staying = (resident || fileManagerService) && residence.start();
     // D-Bus activation already has a FileManager1 request waiting; let that
     // request open the first window instead of opening Home before it arrives.
     if (fileManagerService) {
+        if (staying)
+            return app.exec();
         if (!FileManager1::registerOn(windows))
             return 1;
         // Quit if activation never opens a window, without interrupting any
         // running FileOps jobs that hold their own QEventLoopLocker.
         QTimer::singleShot(30000, &app, [] { QEventLoopLocker idle; });
+        return app.exec();
+    }
+
+    if (resident) {
+        // Its launcher asks for the window next.
+        if (!staying)
+            return 1;
+        Resident::ready();
         return app.exec();
     }
 

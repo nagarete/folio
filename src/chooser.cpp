@@ -1,13 +1,16 @@
 #include "chooser.h"
 
 #include <QDBusConnection>
+#include <QDBusConnectionInterface>
 #include <QDBusMetaType>
+#include <QDBusReply>
 #include <QDir>
 #include <QFile>
 #include <QFileInfo>
 #include <QUrl>
 
 #include "backend.h"
+#include "instance.h"
 #include "windows.h"
 
 bool operator==(const ChooserRule &a, const ChooserRule &b) {
@@ -318,14 +321,30 @@ Chooser::Chooser(QObject *parent, WindowsFactory windows)
     m_idle.start();
 }
 
-bool Chooser::registerOn(QObject *object, WindowsFactory windows) {
+static const QString kPath = QStringLiteral("/org/freedesktop/portal/desktop");
+
+static QString busName() {
+    return Instance::busName(QStringLiteral("org.freedesktop.impl.portal.desktop.folio"));
+}
+
+bool Chooser::registerOn(QObject *object, WindowsFactory windows, bool queue) {
     ChooserFilter::registerTypes();
     QDBusConnection bus = QDBusConnection::sessionBus();
     new Chooser(object, std::move(windows));
     // The portal asks for the object's properties as soon as the name is
     // there, so the object comes first.
-    return bus.registerObject("/org/freedesktop/portal/desktop", object)
-           && bus.registerService("org.freedesktop.impl.portal.desktop.folio");
+    if (!bus.isConnected() || !bus.registerObject(kPath, object))
+        return false;
+    const auto unowned = queue ? QDBusConnectionInterface::QueueService : QDBusConnectionInterface::DontQueueService;
+    const QDBusReply<QDBusConnectionInterface::RegisterServiceReply> reply =
+        bus.interface()->registerService(busName(), unowned);
+    return reply.isValid() && reply.value() != QDBusConnectionInterface::ServiceNotRegistered;
+}
+
+void Chooser::unregister() {
+    QDBusConnection bus = QDBusConnection::sessionBus();
+    bus.unregisterService(busName());
+    bus.unregisterObject(kPath);
 }
 
 void Chooser::OpenFile(const QDBusObjectPath &handle, const QString &, const QString &parentWindow, const QString &title,

@@ -21,7 +21,7 @@ struct FolioBookmark {
     QString label;
 };
 
-// The sidebar's own rows: Folio's places (Home, Recents, Trash), pinned
+// The sidebar's own rows: Folio's places (Home, Recents, Starred, Trash), pinned
 // folders and drives (plugins add the rest). Each list is small, so it is handed to QML
 // as plain maps rather than a model.
 class Places : public QObject {
@@ -47,6 +47,9 @@ public:
     Network *network() const { return m_network; }
 
     Q_INVOKABLE void refresh();
+    // While no window is open nothing is polled.
+    void rest();
+    void wake();
 
     // Pins live in Folio's own JSON bookmark file. On first use, existing GTK
     // bookmarks are imported without changing the source. Returns an empty
@@ -172,6 +175,7 @@ private:
     quint64 m_phoneRequests = 0;
     bool m_bookmarkImportFailureReported = false;
     QTimer m_poll;
+    bool m_resting = false;
     QFutureWatcher<QList<Mount>> m_mounts;
     // Another refresh was asked for while one was reading.
     bool m_rereadMounts = false;

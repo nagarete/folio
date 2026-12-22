@@ -6,7 +6,7 @@ Files (`folio`) is Omarchy's file manager. It's one quiet window that follows yo
 
 - **Three views**: Finder-style columns, a list that opens folders in place as a tree, and a grid with real previews. Ctrl+1/2/3 switches.
 - **Space previews** pictures, video, audio, PDFs, text and Markdown at full size, and the names inside archives, in their own window.
-- **The sidebar** starts with Home, Recents and Trash with restore, then the folders you pin, your drives, phones and cameras, and the machines on your tailnet, which open over SFTP.
+- **The sidebar** starts with Home, Recents, Starred files and Trash with restore, then the folders you pin, your drives, phones and cameras, and the machines on your tailnet, which open over SFTP.
 - **Network** connects to a server by its address (`smb://nas/media`, `sftp://server`, FTP or NFS), and lists the ones connected now, those used before and the hosts in `~/.ssh/config`. A server that doesn't answer never holds up the window.
 - **Right-click** (or Alt+Enter) to open with another app, rename, see Properties (size, dates, owner, permissions), duplicate, compress, share by Dropbox link, Taildrop or LocalSend, and delete. Copy and paste work with other apps, and nothing is ever overwritten.
 - **Split** the window in two with Ctrl+Alt+N to move things between folders.
@@ -30,10 +30,17 @@ Files (`folio`) is Omarchy's file manager. It's one quiet window that follows yo
 | F2, Delete | Rename, move to the trash |
 | Ctrl+I | Properties: size, dates, owner, permissions |
 | Ctrl+Shift+N | New folder |
+| Ctrl+D | Star or unstar |
 | Ctrl+P | Pin the folder |
 | Ctrl+N, Ctrl+Alt+N | New window, split |
 | Tab, Shift+Tab | Sidebar, panes and details |
 | ? | Every other shortcut |
+
+## Staying ready
+
+Folio keeps running after its last window closes, so the next one opens at once: from the launcher, `folio [PATH]`, another app's "Show in folder" or its Open and Save dialogs. With no window open it polls nothing. `folio --quit` closes its windows and ends it, and an update replaces it by itself.
+
+To run a build beside the installed Folio, give it a name: `FOLIO_INSTANCE=test build/folio`. Its D-Bus names end in `.test` and its windows' app ids in `-test`, so the two don't answer for each other.
 
 ## Open and save dialogs
 

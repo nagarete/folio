@@ -22,6 +22,9 @@
 #include <thread>
 
 #include "filemanager1.h"
+#include "instance.h"
+#include "launched.h"
+#include "resident.h"
 
 // Runs the event loop as Folio's runs once its last window has closed: it
 // ends as soon as nothing holds the application, or fails after ten seconds.
@@ -3998,6 +4001,123 @@ private slots:
         QVERIFY(!QFile::exists(fresh.filePath("z.txt")));
     }
 
+    // Told of every rename and move, and of undoing and redoing them, for
+    // stars to follow; never of a copy or of what's put in the trash.
+    void movesAreToldForStarsToFollow()
+    {
+        QTemporaryDir data, dir;
+        const auto restore = dataHomeAt(data.path());
+        FileOps::forgetHistory();
+        write(dir.filePath("a.txt"), "a");
+        QVERIFY(QDir(dir.path()).mkpath("sub"));
+        FileOps ops;
+        QSignalSpy moved(&ops, &FileOps::moved);
+        const auto last = [&] {
+            const auto moves = moved.last().at(0).value<ItemMoves>();
+            return moves.size() == 1 ? QStringList({moves[0].from, moves[0].to}) : QStringList();
+        };
+        const QString a = dir.filePath("a.txt"), b = dir.filePath("b.txt"), in = dir.filePath("sub/b.txt");
+        QCOMPARE(ops.rename(a, "b.txt"), QString());
+        QCOMPARE(last(), QStringList({a, b}));
+        ops.cut({b});
+        ops.paste(dir.filePath("sub"));
+        QTRY_COMPARE(moved.count(), 2);
+        QCOMPARE(last(), QStringList({b, in}));
+        QTRY_VERIFY(ops.busy().isEmpty());
+        ops.undo();
+        QTRY_COMPARE(moved.count(), 3);
+        QCOMPARE(last(), QStringList({in, b}));
+        QTRY_VERIFY(ops.busy().isEmpty());
+        ops.redo();
+        QTRY_COMPARE(moved.count(), 4);
+        QCOMPARE(last(), QStringList({b, in}));
+        QTRY_VERIFY(ops.busy().isEmpty());
+        ops.copy({in});
+        ops.paste(dir.path());
+        QTRY_VERIFY(QFile::exists(b) && ops.busy().isEmpty());
+        ops.trash({b});
+        QTRY_VERIFY(!QFile::exists(b) && ops.busy().isEmpty());
+        QCOMPARE(moved.count(), 4);
+        FileOps::forgetHistory();
+    }
+
+    void aDropFromTwoDrivesTakesTheStarOfWhatMoves()
+    {
+        // Named for its first item, which is copied from another drive, a
+        // drop still moves the ones on this drive, and undo moves them back.
+        const auto other = elsewhere();
+        if (!other)
+            QSKIP("Needs a second drive.");
+        QTemporaryDir data, dir;
+        const auto restore = dataHomeAt(data.path());
+        FileOps::forgetHistory();
+        QVERIFY(QDir(dir.path()).mkpath("into"));
+        const QString copied = other->filePath("copied.txt"), here = dir.filePath("here.txt");
+        const QString there = dir.filePath("into/here.txt");
+        write(copied, "c");
+        write(here, "h");
+        Stars stars(data.filePath("starred.json"));
+        QCOMPARE(stars.toggle({copied, here}), QString());
+        FileOps ops;
+        connect(&ops, &FileOps::moved, &stars, [&](const ItemMoves &moves) { QCOMPARE(stars.moved(moves), QString()); });
+        ops.dropInto({QUrl::fromLocalFile(copied), QUrl::fromLocalFile(here)}, dir.filePath("into"));
+        QTRY_VERIFY(QFile::exists(there) && ops.busy().isEmpty());
+        QVERIFY(QFile::exists(copied) && !QFile::exists(here));
+        QVERIFY(stars.has(copied) && stars.has(there) && !stars.has(here));
+        ops.undo();
+        QTRY_VERIFY(QFile::exists(here) && ops.busy().isEmpty());
+        QVERIFY(stars.has(copied) && stars.has(here) && !stars.has(there));
+        FileOps::forgetHistory();
+    }
+
+    void aMergedFoldersStarGoesWithIt_data()
+    {
+        QTest::addColumn<bool>("from");
+        QTest::addColumn<bool>("to");
+        QTest::newRow("the one that goes") << true << false;
+        QTest::newRow("the one that stays") << false << true;
+        QTest::newRow("both") << true << true;
+    }
+
+    void aMergedFoldersStarGoesWithIt()
+    {
+        QFETCH(bool, from);
+        QFETCH(bool, to);
+        QTemporaryDir data, dir;
+        const auto restore = dataHomeAt(data.path());
+        FileOps::forgetHistory();
+        QVERIFY(QDir(dir.path()).mkpath("album") && QDir(dir.path()).mkpath("to/album"));
+        const QString goes = dir.filePath("album"), stays = dir.filePath("to/album");
+        write(goes + "/a.jpg", "a");
+        write(stays + "/b.jpg", "b");
+        QStringList before{goes + "/a.jpg", stays + "/b.jpg"};
+        if (from)
+            before << goes;
+        if (to)
+            before << stays;
+        const QStringList after{stays + "/a.jpg", stays + "/b.jpg", stays};
+        const auto sorted = [](QStringList paths) { paths.sort(); return paths; };
+        const QString file = data.filePath("starred.json");
+        Stars stars(file);
+        QCOMPARE(stars.toggle(before), QString());
+        FileOps ops;
+        connect(&ops, &FileOps::moved, &stars, [&](const ItemMoves &moves) { QCOMPARE(stars.moved(moves), QString()); });
+        ops.cut({goes});
+        ops.paste(dir.filePath("to"));
+        ops.answerClash("replace", false);
+        QTRY_VERIFY(ops.busy().isEmpty());
+        QVERIFY(!QFile::exists(goes));
+        QCOMPARE(sorted(Stars::read(file)), sorted(after));
+        // Undone, each folder has the star it had, and none it hadn't.
+        ops.undo();
+        QTRY_VERIFY(QFile::exists(goes) && ops.busy().isEmpty());
+        QCOMPARE(sorted(Stars::read(file)), sorted(before));
+        ops.redo();
+        QTRY_VERIFY(!QFile::exists(goes) && ops.busy().isEmpty());
+        QCOMPARE(sorted(Stars::read(file)), sorted(after));
+        FileOps::forgetHistory();
+    }
+
     void undoAndRedoRenameMoveAndTrash()
     {
         QTemporaryDir data, dir;
@@ -4867,11 +4987,25 @@ private slots:
         write(from.filePath("box/a.txt"), "a");
         write(from.filePath("box/sub/b.txt"), "b");
         write(from.filePath("box/z.txt"), "z");
+        // Starred, each keeps its star wherever the stop left it.
+        const QString file = data.filePath("starred.json");
+        Stars stars(file);
+        const auto starred = [&](const QStringList &paths) {
+            QStringList now = Stars::read(file), then = paths;
+            now.sort();
+            then.sort();
+            return now == then;
+        };
+        const QStringList home{from.filePath("box/a.txt"), from.filePath("box/z.txt")};
+        const QStringList away{other->filePath("box/a.txt"), other->filePath("box/z.txt")};
+        QCOMPARE(stars.toggle(home), QString());
         FileOps ops;
+        connect(&ops, &FileOps::moved, &stars, [&](const ItemMoves &moves) { QCOMPARE(stars.moved(moves), QString()); });
         QSignalSpy failed(&ops, &FileOps::failed);
         ops.cut({from.filePath("box")});
         ops.paste(other->path());
         QTRY_VERIFY(ops.busy().isEmpty());
+        QVERIFY(starred(away));
         const QByteArray pipe = QFile::encodeName(other->filePath("box/pipe"));
         QVERIFY(mkfifo(pipe.constData(), 0600) == 0);
         ops.undo();
@@ -4887,6 +5021,7 @@ private slots:
         QTRY_VERIFY(ops.busy().isEmpty());
         QCOMPARE(contents(from.filePath("box/a.txt")), QByteArray("a"));
         QCOMPARE(contents(other->filePath("box/z.txt")), QByteArray("z"));
+        QVERIFY(starred({home[0], away[1]}));
         QVERIFY(QFile::remove(other->filePath("box/pipe")));
         ops.undo();
         QTRY_VERIFY(ops.busy().isEmpty());
@@ -4896,6 +5031,7 @@ private slots:
         QCOMPARE(contents(from.filePath("box/z.txt")), QByteArray("z"));
         QVERIFY(!QFileInfo::exists(other->filePath("box")));
         QCOMPARE(ops.undoName(), QString());
+        QVERIFY(starred(home));
         ops.redo();
         QTRY_VERIFY(ops.busy().isEmpty());
         QCOMPARE(failed.count(), 0);
@@ -5887,6 +6023,83 @@ private slots:
         QCOMPARE(busyStarts, 1);
         QCOMPARE(ops.undoName(), QString());
         QCOMPARE(everything(dir.path()), QStringList({"bad1.zip", "bad2.zip"}));
+    }
+
+    void residentOpensWindowsForItsOwnBuildAndDisplay()
+    {
+        QTemporaryDir dir;
+        QVERIFY(QDir(dir.path()).mkdir("sub"));
+        write(dir.filePath("sub/file.txt"), "hi");
+        write(dir.filePath("folio"), "one build");
+
+        Translator translator;
+        Theme theme(dir.filePath("theme"));
+        Places places(dir.path());
+        Thumbnails thumbnails(dir.filePath("cache"));
+        Plugins plugins(QStringLiteral("en"), {});
+        QQmlEngine engine;
+        engine.addImageProvider("thumb", new ThumbnailProvider(&thumbnails));
+        engine.addImageProvider("plugin-icon", new PluginIconProvider);
+        engine.rootContext()->setContextProperty("translator", &translator);
+        engine.rootContext()->setContextProperty("theme", &theme);
+        engine.rootContext()->setContextProperty("places", &places);
+        engine.rootContext()->setContextProperty("plugins", &plugins);
+
+        Windows windows(&engine, &plugins);
+        QSignalSpy first(&windows, &Windows::opened), last(&windows, &Windows::emptied);
+        const QString appId = QGuiApplication::desktopFileName();
+        const Resident::Client folio{dir.filePath("folio"), "wayland-1"};
+        Resident resident(&windows, folio);
+
+        // Another build, or another display, opens its own window.
+        QVERIFY(!resident.openFor({dir.filePath("other"), "wayland-1"}, dir.path(), {}, {}));
+        QVERIFY(!resident.openFor({dir.filePath("folio"), "wayland-2"}, dir.path(), {}, {}));
+        QVERIFY(!windows.latest());
+
+        QVERIFY(resident.openFor(folio, dir.filePath("sub"), "file.txt", "a-token"));
+        QCOMPARE(windows.latest()->path(), dir.filePath("sub"));
+        QTRY_COMPARE(windows.latest()->folder()->selectedPaths(), QStringList{dir.filePath("sub/file.txt")});
+        QVERIFY(!qEnvironmentVariableIsSet("XDG_ACTIVATION_TOKEN"));
+        QCOMPARE(QGuiApplication::desktopFileName(), appId);
+        QVERIFY(resident.openFor(folio, dir.path(), {}, {}));
+        QCOMPARE(first.count(), 1);
+        QCOMPARE(last.count(), 0);
+
+        windows.closeAll();
+        QVERIFY(!windows.latest());
+        QCOMPARE(last.count(), 1);
+
+        // Replaced on disk, the old one opens nothing more.
+        write(dir.filePath("folio.new"), "the next build");
+        QVERIFY(QFile::remove(dir.filePath("folio")));
+        QVERIFY(QFile::rename(dir.filePath("folio.new"), dir.filePath("folio")));
+        QVERIFY(!resident.openFor(folio, dir.path(), {}, {}));
+        QVERIFY(!windows.latest());
+        QCoreApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+    }
+
+    void instanceKeepsATestBuildsNamesApart()
+    {
+        const auto unset = envGuard("FOLIO_INSTANCE", QByteArray());
+        QVERIFY(Instance::valid());
+        QCOMPARE(Instance::busName("org.omarchy.folio"), QString("org.omarchy.folio"));
+        QCOMPARE(Instance::appId("folio-chooser"), QString("folio-chooser"));
+        const auto set = envGuard("FOLIO_INSTANCE", QByteArray("bench"));
+        QVERIFY(Instance::valid());
+        QCOMPARE(Instance::busName("org.omarchy.folio"), QString("org.omarchy.folio.bench"));
+        QCOMPARE(Instance::appId("folio-chooser"), QString("folio-chooser-bench"));
+        const auto bad = envGuard("FOLIO_INSTANCE", QByteArray("a.b"));
+        QVERIFY(!Instance::valid());
+    }
+
+    void openedAppsGetValidScopeNames()
+    {
+        const auto unset = envGuard("FOLIO_INSTANCE", QByteArray());
+        QCOMPARE(Launched::scopeName(42, "org.gimp.GIMP"), QString("app-folio-org.gimp.GIMP-42.scope"));
+        QCOMPARE(Launched::scopeName(42, "my-app é"), QString("app-folio-my\\x2dapp\\x20\\xc3\\xa9-42.scope"));
+        QCOMPARE(Launched::scopeName(42, ".app"), QString("app-folio-\\x2eapp-42.scope"));
+        // systemd takes names of up to 255 characters.
+        QVERIFY(Launched::scopeName(4194304, QString(300, QChar('-'))).size() <= 255);
     }
 
     void fileManager1NormalizesTrailingSlashesAndRoot()
