@@ -85,11 +85,20 @@ update_source() {
     return
   fi
 
+  # A dry run fetches nothing, so it can only tell when the commit is here.
+  if ((!dry_run)); then
+    git -C "$dir" fetch -q origin "$branch"
+    remote=$(git -C "$dir" rev-parse FETCH_HEAD)
+  fi
+  if git -C "$dir" cat-file -e "$remote^{commit}" 2>/dev/null &&
+    ! git -C "$dir" merge-base --is-ancestor HEAD "$remote"; then
+    die "$dir has diverged from the fork's $branch. Rebase or merge it by hand, then run this again"
+  fi
+
   todo "update $dir from ${head:0:7} to ${remote:0:7}"
   source_behind=1
   ((dry_run)) && return
-  git -C "$dir" fetch origin "$branch"
-  git -C "$dir" merge --ff-only FETCH_HEAD
+  git -C "$dir" merge -q --ff-only "$remote"
 }
 
 build_and_install() {
@@ -132,6 +141,18 @@ local_exec() {
   sed -E "s#^Exec=(/usr/bin/)?folio( |\$)#Exec=$HOME/.local/bin/folio\2#" "$1"
 }
 
+# dbus-broker watches only the service directories that existed when it
+# started, so it is told to look again.
+reload_bus() {
+  ((!dry_run)) || return 0
+  systemctl --user is-active -q dbus-broker.service 2>/dev/null || return 0
+  if systemctl --user reload dbus-broker.service; then
+    say reloaded "dbus-broker, so it sees the service files"
+  else
+    say warning "could not reload dbus-broker. Log out and in to use the service files"
+  fi
+}
+
 install_launchers() {
   # A dry run before the first clone reads the checkout this script is in.
   local share=$dir/share
@@ -142,8 +163,9 @@ install_launchers() {
     put "$data/applications/$name" "$(local_exec "$share/$name")"
   done
 
-  local services=$data/dbus-1/services
+  local services=$data/dbus-1/services before
   name=org.freedesktop.impl.portal.desktop.folio.service
+  before=$changes
   put "$services/$name" "$(local_exec "$share/$name")"
 
   # Upstream renamed the FileManager1 service, so take whichever name the
@@ -160,12 +182,20 @@ install_launchers() {
     todo "remove $services/$other, replaced by $name"
     ((dry_run)) || rm -- "$services/$other"
   fi
+  if ((changes > before)); then
+    reload_bus
+  fi
 }
 
 set_portal() {
   local conf=$config/xdg-desktop-portal/hyprland-portals.conf
   local key=org.freedesktop.impl.portal.FileChooser
-  if [[ -f $conf ]] && grep -qxF "$key=folio;gtk" "$conf"; then
+  # Spaces around = are allowed, and of two lines for a key the later one wins.
+  local match="^[[:space:]]*${key//./[.]}[[:space:]]*=" last=
+  if [[ -f $conf ]]; then
+    last=$(grep -E "$match" "$conf" | tail -n1 || true)
+  fi
+  if [[ $last =~ =[[:space:]]*folio\;gtk[[:space:]]*$ ]]; then
     ok "file dialogs use folio, then gtk"
     return
   fi
@@ -180,8 +210,8 @@ set_portal() {
   [[ -f $seed ]] || seed=/usr/share/xdg-desktop-portal/hyprland-portals.conf
   [[ -f $seed ]] || seed=/dev/null
   local body
-  body=$(awk -v key="$key" -v line="$key=folio;gtk" '
-    index($0, key "=") == 1 { if (!done) print line; done = 1; next }
+  body=$(awk -v match_key="$match" -v line="$key=folio;gtk" '
+    $0 ~ match_key { if (!done) print line; done = 1; next }
     { lines[++n] = $0; print }
     $0 == "[preferred]" && !done { print line; done = 1 }
     END {
@@ -288,8 +318,10 @@ main() {
   config=${XDG_CONFIG_HOME:-$HOME/.config}
   backup_dir=${XDG_STATE_HOME:-$HOME/.local/state}/folio-install-backups/$(date +%Y%m%d-%H%M%S)
 
-  install_packages
+  # The checkout goes first: one that can't be updated stops the run before
+  # anything is installed.
   update_source
+  install_packages
   build_and_install
   install_launchers
   set_portal
