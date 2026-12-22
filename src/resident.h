@@ -37,14 +37,21 @@ public:
     // another Folio holds it or there's no bus.
     bool start();
 
-    // The other end, called before there's a QGuiApplication. Both wait for
-    // the running Folio's answer, and are false without one.
-    static bool openInRunning(const QString &folder, const QString &select);
-    static bool quitRunning();
+    // Tells the launch() waiting for it that it takes requests now.
+    static void ready();
 
-    // Starts this program again as the resident Folio, in a session of its
-    // own, so it outlives the terminal or launcher that ran `folio`.
-    static bool launch(const QString &folder, const QString &select);
+    // The other end, called before there's a QGuiApplication. Stuck is a
+    // Folio that's there but didn't answer in time.
+    enum Answer { Done, Refused, NotRunning, Stuck };
+    static Answer openInRunning(const QString &folder, const QString &select);
+    static Answer quitRunning();
+
+    // Starts this program as the resident Folio, with no window yet, and
+    // waits until it's ready. It's a systemd unit of its own, so it doesn't
+    // end with the terminal, launcher or service that ran `folio`, nor pass
+    // that one's environment on to what's opened from Folio later.
+    static bool launch(QString *error);
+    static bool canLaunch();
 
     // Opens the window, or answers false for the caller to open its own.
     bool openFor(const Client &client, const QString &folder, const QString &select, const QString &token);

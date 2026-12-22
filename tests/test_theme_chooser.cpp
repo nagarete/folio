@@ -1561,6 +1561,14 @@ private slots:
             QVERIFY2(r.err.contains("usage: folio"), r.err.constData());
         }
 
+        // Without a display a window can't open, which is an error, not a crash.
+        {
+            const auto r = run({"/tmp"}, true);
+            QVERIFY(r.finished);
+            QCOMPARE(r.code, 1);
+            QVERIFY2(r.err.contains("no display"), r.err.constData());
+        }
+
         // With no Folio running, `--quit` has nothing to do, display or not.
         // (The bus is one that isn't there, so it can't reach the user's.)
         {

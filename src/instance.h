@@ -9,6 +9,7 @@ namespace Instance {
 
 // False when FOLIO_INSTANCE holds something no bus name can end in.
 bool valid();
+bool named();
 QString busName(const QString &name);
 QString appId(const QString &id);
 

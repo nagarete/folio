@@ -14,6 +14,9 @@
 #include <cstdio>
 #include <cstring>
 #include <malloc.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <unistd.h>
 #include <memory>
 #include <optional>
 #include <vector>
@@ -184,11 +187,64 @@ static std::optional<Request> plainRequest(int argc, char *argv[]) {
 }
 
 // Whether windows go to the desktop, where a Folio can stay for the next one.
-// Without a display, or drawing offscreen, it runs by itself.
+// Drawing offscreen, say, it runs by itself.
 static bool onDesktop() {
     const QByteArray platform = qgetenv("QT_QPA_PLATFORM");
-    return (!qEnvironmentVariableIsEmpty("WAYLAND_DISPLAY") || !qEnvironmentVariableIsEmpty("DISPLAY"))
-           && (platform.isEmpty() || platform.startsWith("wayland") || platform.startsWith("xcb"));
+    return platform.isEmpty() || platform.startsWith("wayland") || platform.startsWith("xcb");
+}
+
+// Whether there's a display to open a window on. Without one Qt aborts, core
+// dump and all, so it's looked for first. An X display is taken at its word.
+static bool hasDisplay() {
+    const QByteArray platform = qgetenv("QT_QPA_PLATFORM");
+    if (!qEnvironmentVariableIsEmpty("DISPLAY") && (platform.isEmpty() || platform.contains("xcb")))
+        return true;
+    QByteArray path = qgetenv("WAYLAND_DISPLAY");
+    if (path.isEmpty())
+        return false;
+    if (!path.startsWith('/'))
+        path = qgetenv("XDG_RUNTIME_DIR") + '/' + path;
+    sockaddr_un address{};
+    address.sun_family = AF_UNIX;
+    if (size_t(path.size()) >= sizeof(address.sun_path))
+        return false;
+    std::memcpy(address.sun_path, path.constData(), size_t(path.size()));
+    const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    const bool connected = fd >= 0 && connect(fd, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) == 0;
+    if (fd >= 0)
+        close(fd);
+    return connected;
+}
+
+// `folio [PATH]` on the desktop: the exit code once the window is open, or
+// won't be; null when this process should open one itself.
+static std::optional<int> openInResident(const QString &target) {
+    if (!hasDisplay()) {
+        fprintf(stderr, "folio: no display to open a window on\n");
+        return 1;
+    }
+    QString select, error;
+    const QString folder = Windows::startPath(target, &select);
+    Resident::Answer answer = Resident::openInRunning(folder, select);
+    // One replaced on disk leaves as it refuses: it's then not running.
+    if (answer == Resident::Refused)
+        answer = Resident::openInRunning(folder, select);
+    if (answer == Resident::NotRunning && Resident::canLaunch()) {
+        const bool launched = Resident::launch(&error);
+        // Asked even if that failed: another `folio` may have got there first.
+        answer = Resident::openInRunning(folder, select);
+        if (answer == Resident::NotRunning && !launched) {
+            fprintf(stderr, "folio: couldn't start: %s\n", qPrintable(error));
+            return 1;
+        }
+    }
+    if (answer == Resident::Done)
+        return 0;
+    if (answer == Resident::Stuck) {
+        fprintf(stderr, "folio: the running Folio isn't responding\n");
+        return 1;
+    }
+    return {};
 }
 
 static void setUp(QGuiApplication &app) {
@@ -381,13 +437,15 @@ int main(int argc, char *argv[]) {
     // next.
     if (const auto request = plainRequest(argc, argv)) {
         if (request->quit) {
-            Resident::quitRunning();
-            return 0;
+            const Resident::Answer answer = Resident::quitRunning();
+            if (answer == Resident::Done || answer == Resident::NotRunning)
+                return 0;
+            fprintf(stderr, "folio: the running Folio isn't responding\n");
+            return 1;
         }
-        QString select;
-        const QString folder = Windows::startPath(request->target, &select);
-        if (onDesktop() && (Resident::openInRunning(folder, select) || Resident::launch(folder, select)))
-            return 0;
+        if (onDesktop())
+            if (const auto exitCode = openInResident(request->target))
+                return *exitCode;
     }
 
 #ifdef __GLIBC__
@@ -497,12 +555,19 @@ int main(int argc, char *argv[]) {
         return app.exec();
     }
 
+    if (resident) {
+        // Its launcher asks for the window next.
+        if (!staying)
+            return 1;
+        Resident::ready();
+        return app.exec();
+    }
+
     QString select;
     const QString start = Windows::startPath(target, &select);
     if (!windows->open(start, select))
         return 1;
-    if (!staying)
-        FileManager1::registerOn(windows);
+    FileManager1::registerOn(windows);
 
     return app.exec();
 }

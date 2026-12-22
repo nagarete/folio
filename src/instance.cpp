@@ -11,6 +11,10 @@ bool Instance::valid() {
     return suffix().isEmpty() || element.match(suffix()).hasMatch();
 }
 
+bool Instance::named() {
+    return !suffix().isEmpty();
+}
+
 QString Instance::busName(const QString &name) {
     return suffix().isEmpty() ? name : name + '.' + suffix();
 }
