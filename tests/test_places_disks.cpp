@@ -207,66 +207,55 @@ private slots:
         QVERIFY(QString::fromUtf8(g_mount_operation_get_domain(operation)).isEmpty());
     }
 
-    void placesListEveryFolderInHome()
+    void placesLeadWithHomeRecentsAndTrash()
     {
+        // Home is one row, however many folders are in it, whatever an
+        // older Folio left in its list of folders hidden from Home.
         QTemporaryDir home;
-        for (const char *dir : {"Work", "Documents", "omarchy", ".config", "project10", "project9"})
-            QDir(home.path()).mkpath(dir);
-        write(home.filePath("notes.txt"), "not a folder");
-        auto names = [](const Places &p) {
-            QStringList list;
-            for (const auto &v : p.places()) list << v.toMap().value("name").toString();
-            return list;
-        };
-        QCOMPARE(names(Places(home.path())),
-                 QStringList({"Documents", "Omarchy", "Project9", "Project10", "Work"}));
-
-        // The XDG folders have glyphs of their own; Dropbox's mark comes
-        // from its plugin.
-        QDir(home.path()).mkpath("Dropbox");
-        const Places withDropbox(home.path());
-        QCOMPARE(names(withDropbox).at(1), QString("Dropbox"));
-        QCOMPARE(withDropbox.places().at(1).toMap().value("icon").toString(), QString("folder"));
-        QCOMPARE(withDropbox.places().at(0).toMap().value("icon").toString(), QString("documents"));
-        // Omarchy's folder shows Omarchy's mark, from the app's resources.
-        QCOMPARE(withDropbox.places().at(2).toMap().value("name").toString(), QString("Omarchy"));
-        QCOMPARE(withDropbox.places().at(2).toMap().value("icon").toString(), QString(":/omarchy.svg"));
-        QVERIFY(QFile::exists(":/omarchy.svg"));
+        for (int i = 0; i < 32; ++i)
+            QDir(home.path()).mkpath(QString("Folder %1").arg(i));
+        const QString hidden = home.filePath(".config/folio/hidden-in-home");
+        QDir().mkpath(QFileInfo(hidden).absolutePath());
+        for (const QByteArray &names : {QByteArray(), QByteArray("[]"), QByteArray("[\"Folder 1\", \"Folder 2\"]")}) {
+            if (!names.isEmpty())
+                write(hidden, names);
+            const Places places(home.path());
+            QStringList icons;
+            for (const QVariant &place : places.places())
+                icons << place.toMap().value("icon").toString();
+            QCOMPARE(icons, QStringList({"home", "recent", "trash"}));
+            QCOMPARE(places.places().first().toMap().value("path").toString(), home.path());
+            QVERIFY(places.pinned().isEmpty());
+        }
     }
 
-    void placesKeepExactNamesWhenCaseCollides()
+    void placesPinHomesOwnFolders()
     {
         QTemporaryDir home;
-        for (const char *dir : {"Work", "work", "go", "omarchy"})
+        for (const char *dir : {"Downloads", "Projects", "omarchy"})
             QDir(home.path()).mkpath(dir);
-        auto names = [](const Places &p) {
-            QStringList list;
-            for (const auto &v : p.places()) list << v.toMap().value("name").toString();
-            return list;
-        };
-        auto paths = [](const Places &p) {
-            QStringList list;
-            for (const auto &v : p.places()) list << v.toMap().value("path").toString();
-            return list;
-        };
-
-        // Unique lowercase folders still capitalize, while colliding
-        // case-distinct folders keep their exact original names.
+        // Pinned by an older Folio that hid them, whether or not they're
+        // on its list of folders hidden from Home.
+        QDir(home.path()).mkpath(".config/folio");
+        write(home.filePath(".config/folio/hidden-in-home"), "[\"Projects\"]");
         Places places(home.path());
-        QCOMPARE(names(places), QStringList({"Go", "Omarchy", "Work", "work"}));
-        QCOMPARE(paths(places), QStringList({home.filePath("go"), home.filePath("omarchy"),
-                                             home.filePath("Work"), home.filePath("work")}));
-
-        // Hiding one of a colliding pair clears the collision for the
-        // remaining visible folder.
-        places.hideFromHome(home.filePath("Work"));
-        QCOMPARE(names(places), QStringList({"Go", "Omarchy", "Work"}));
-        QCOMPARE(paths(places), QStringList({home.filePath("go"), home.filePath("omarchy"),
-                                             home.filePath("work")}));
-
-        // Showing it again restores the exact names for both.
-        places.showInHome(home.filePath("Work"));
-        QCOMPARE(names(places), QStringList({"Go", "Omarchy", "Work", "work"}));
+        for (const char *dir : {"Downloads", "Projects", "omarchy"})
+            QCOMPARE(places.pin(home.filePath(dir)), QString());
+        QCOMPARE(places.pinned().size(), 3);
+        auto shown = [&](int at, const char *key) { return places.pinned().at(at).toMap().value(key).toString(); };
+        // The XDG folders and Omarchy's keep glyphs of their own.
+        QCOMPARE(shown(0, "icon"), QString("downloads"));
+        QCOMPARE(shown(1, "icon"), QString("folder"));
+        QCOMPARE(shown(2, "icon"), QString(":/omarchy.svg"));
+        QVERIFY(QFile::exists(":/omarchy.svg"));
+        QCOMPARE(shown(2, "name"), QString("Omarchy"));
+        QVERIFY(places.movePin(home.filePath("Projects"), home.filePath("Downloads")));
+        QCOMPARE(shown(0, "path"), home.filePath("Projects"));
+        places.unpin(home.filePath("Downloads"));
+        QCOMPARE(places.pinned().size(), 2);
+        // Home itself has its row already.
+        QVERIFY(!places.pin(home.path()).isEmpty());
+        QVERIFY(!places.isPinned(home.path()));
     }
 
     void importingPinsReportsWhenFolioCannotSaveThem()
@@ -359,13 +348,14 @@ private slots:
         QTemporaryDir home;
         QDir(home.path()).mkpath("Work");
         Places places(home.path());
+        QCOMPARE(places.pin(home.filePath("Work")), QString());
         // Checked before the event loop runs again: the drives, read in
         // the background, are told when they change, and their free space
         // may have.
         QSignalSpy changed(&places, &Places::changed);
         places.refresh();
         QCOMPARE(changed.count(), 0);
-        QDir(home.path()).mkpath("Music");
+        QVERIFY(QDir(home.path()).rmdir("Work"));
         places.refresh();
         QCOMPARE(changed.count(), 1);
     }
@@ -377,22 +367,21 @@ private slots:
             QDir(home.path()).mkpath(dir);
         const QString bookmarks = home.filePath(".config/gtk-3.0/bookmarks");
         QDir().mkpath(QFileInfo(bookmarks).absolutePath());
-        // Omarchy's seeded home folders and a remote bookmark are kept in
-        // the file but not shown as pins.
+        // A remote bookmark is kept in the file but not shown as a pin.
         write(bookmarks, QUrl::fromLocalFile(home.filePath("Downloads")).toEncoded() + " Downloads\n"
                          "sftp://studio/srv Studio\n"
                          + QUrl::fromLocalFile(home.filePath("Work/hype")).toEncoded() + " Slides\n");
 
         Places places(home.path());
-        QCOMPARE(places.pinned().size(), 1);
-        QCOMPARE(places.pinned().at(0).toMap().value("name").toString(), QString("Slides"));
+        QCOMPARE(places.pinned().size(), 2);
+        QCOMPARE(places.pinned().at(0).toMap().value("name").toString(), QString("Downloads"));
+        QCOMPARE(places.pinned().at(1).toMap().value("name").toString(), QString("Slides"));
 
         QCOMPARE(places.pin(home.filePath("Work/folio")), QString());
         QVERIFY(places.isPinned(home.filePath("Work/folio")));
-        QCOMPARE(places.pinned().size(), 2);
-        QVERIFY(!places.pin(home.filePath("Downloads")).isEmpty()); // already under Home
-        // Hidden folders in home aren't listed under Home, so they can be
-        // pinned.
+        QCOMPARE(places.pinned().size(), 3);
+        QCOMPARE(places.pin(home.filePath("Downloads")), QString()); // pinned already
+        QCOMPARE(places.pinned().size(), 3);
         QCOMPARE(places.pin(home.filePath(".config")), QString());
         QVERIFY(places.isPinned(home.filePath(".config")));
         places.unpin(home.filePath(".config"));
@@ -409,7 +398,7 @@ private slots:
         QFile legacyFile(bookmarks);
         QVERIFY(legacyFile.open(QIODevice::ReadOnly));
         QVERIFY(legacyFile.readAll().contains("Work/hype"));
-        QCOMPARE(places.pinned().size(), 1);
+        QCOMPARE(places.pinned().size(), 2);
     }
 
     void placesReorderPinsInFolioBookmarks()
@@ -429,7 +418,7 @@ private slots:
         const QByteArray downloadsLine = QUrl::fromLocalFile(home.filePath("Downloads")).toEncoded() + " Downloads\n";
         write(bookmarks, firstLine + duplicate + downloadsLine + secondLine + remote);
         Places places(home.path());
-        QCOMPARE(places.pinned().size(), 2);
+        QCOMPARE(places.pinned().size(), 3);
 
         // Other Folio writes can add entries between sidebar refreshes.
         // Moving a pin keeps untouched bookmarks in place and duplicates together.
@@ -469,10 +458,10 @@ private slots:
             paths << pin.toMap().value("path").toString();
             names << pin.toMap().value("name").toString();
         }
-        QCOMPARE(paths, QStringList({second, third, first}));
-        QCOMPARE(names, QStringList({"Slides", "files", "Folio Notes"}));
+        QCOMPARE(paths, QStringList({home.filePath("Downloads"), second, third, first}));
+        QCOMPARE(names, QStringList({"Downloads", "Slides", "files", "Folio Notes"}));
         QVERIFY(!places.movePin(first, first));
-        QVERIFY(!places.movePin(first, home.filePath("Downloads")));
+        QVERIFY(!places.movePin(first, home.path()));
 
         // Folio reports a failed save without changing its in-memory order.
         if (::geteuid() != 0) {
@@ -584,73 +573,6 @@ private slots:
         QFile legacyFile(bookmarks);
         QVERIFY(legacyFile.open(QIODevice::ReadOnly));
         QCOMPARE(legacyFile.readAll(), legacyContents);
-    }
-
-    // Hide in a Home folder's sidebar menu takes it out of Home; Show in
-    // Home puts it back. A hidden one can be pinned, and a rename takes its
-    // hiding (or its pin) along.
-    void placesHideFoldersFromHome()
-    {
-        QTemporaryDir home;
-        for (const char *dir : {"Work", "go", "Dropbox", "Elsewhere/deep"})
-            QDir(home.path()).mkpath(dir);
-        auto names = [](const Places &p) {
-            QStringList list;
-            for (const auto &v : p.places()) list << v.toMap().value("name").toString();
-            return list;
-        };
-        Places places(home.path());
-        QCOMPARE(names(places), QStringList({"Dropbox", "Elsewhere", "Go", "Work"}));
-
-        places.hideFromHome(home.filePath("go"));
-        QCOMPARE(names(places), QStringList({"Dropbox", "Elsewhere", "Work"}));
-        QVERIFY(places.hiddenFromHome(home.filePath("go")));
-        QVERIFY(!places.hiddenFromHome(home.filePath("Work")));
-        // Only home's own folders are hidden from Home.
-        places.hideFromHome(home.filePath("Elsewhere/deep"));
-        QVERIFY(!places.hiddenFromHome(home.filePath("Elsewhere/deep")));
-        // Kept between launches.
-        QCOMPARE(names(Places(home.path())), QStringList({"Dropbox", "Elsewhere", "Work"}));
-
-        // No longer under Home, it can be pinned.
-        QCOMPARE(places.pin(home.filePath("go")), QString());
-        QCOMPARE(places.pinned().size(), 1);
-
-        // Renamed, it stays hidden and pinned under its new name.
-        QVERIFY(QDir(home.path()).rename("go", "golang"));
-        places.renamed(home.filePath("go"), home.filePath("golang"));
-        QVERIFY(places.hiddenFromHome(home.filePath("golang")));
-        QVERIFY(!places.hiddenFromHome(home.filePath("go")));
-        QVERIFY(places.isPinned(home.filePath("golang")));
-        QCOMPARE(names(places), QStringList({"Dropbox", "Elsewhere", "Work"}));
-
-        // Shown in Home again, it's there rather than among the pins.
-        places.showInHome(home.filePath("golang"));
-        QCOMPARE(names(places), QStringList({"Dropbox", "Elsewhere", "Golang", "Work"}));
-        QVERIFY(!places.hiddenFromHome(home.filePath("golang")));
-        QCOMPARE(places.pinned().size(), 0);
-
-
-        // A name is kept whole, whatever it has in it: hiding one with a
-        // newline hides it, not folders named after its halves.
-        QVERIFY(QDir(home.path()).mkdir("Two\nLines"));
-        QVERIFY(QDir(home.path()).mkdir("Two"));
-        Places lines(home.path());
-        lines.hideFromHome(home.filePath("Two\nLines"));
-        QVERIFY(lines.hiddenFromHome(home.filePath("Two\nLines")));
-        QVERIFY(!lines.hiddenFromHome(home.filePath("Two")));
-        QVERIFY(names(Places(home.path())).contains("Two"));
-        QVERIFY(!names(Places(home.path())).contains("Two\nLines"));
-        lines.showInHome(home.filePath("Two\nLines"));
-        // A save that fails says so, and changes nothing.
-        const QString settings = home.filePath(".config/folio");
-        QVERIFY(QFile::setPermissions(settings, QFile::ReadOwner | QFile::ExeOwner));
-        QSignalSpy failed(&places, &Places::failed);
-        places.hideFromHome(home.filePath("Work"));
-        QCOMPARE(failed.count(), 1);
-        QVERIFY(failed.last().first().toString().startsWith("Couldn't save the hidden folders"));
-        QVERIFY(names(places).contains("Work"));
-        QVERIFY(QFile::setPermissions(settings, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
     }
 
     void typedViewsGoToTheirView()
@@ -851,7 +773,7 @@ private slots:
 
         // Vertical pin drags still work when the sidebar is scrollable, and
         // drops inside the sidebar's horizontal margin still hit the pin.
-        root->setProperty("sidebarHeight", 220);
+        root->setProperty("sidebarHeight", 290);
         QTRY_VERIFY(flick->property("contentHeight").toReal() > flick->height());
         QTRY_VERIFY(position("First").y() < position("Third").y());
         const QPoint thirdMargin(4, position("Third").y());
@@ -918,26 +840,22 @@ private slots:
                 property string home: "/tmp/home"
                 property var places: []
                 property var pinned: []
-                property var views: []
                 property var devices: []
                 signal failed(string message)
                 signal mounted(string volume, string root, string identity, string volumeKey)
                 function unpin(path) {}
-                function hideFromHome(path) {}
                 function pin(path) { return "" }
                 function eject(path) {}
                 function mount(volume, identity, volumeKey) {}
                 function reset() {
-                    places = [{ name: "Documents", path: "/tmp/home/Documents", icon: "folder" }]
-                    pinned = [{ name: "Work", path: "/tmp/work", icon: "folder" }]
+                    pinned = [{ name: "Documents", path: "/tmp/home/Documents", icon: "folder" },
+                              { name: "Work", path: "/tmp/work", icon: "folder" }]
                     devices = [{ name: "USB Drive", path: "/mnt/usb", icon: "drive", release: "eject", free: 1024 }]
                 }
                 function rebuild() {
-                    places = [
-                        { name: "Documents", path: "/tmp/home/Documents", icon: "folder" },
-                        { name: "Downloads", path: "/tmp/home/Downloads", icon: "folder" }
-                    ]
                     pinned = [
+                        { name: "Documents", path: "/tmp/home/Documents", icon: "folder" },
+                        { name: "Downloads", path: "/tmp/home/Downloads", icon: "folder" },
                         { name: "Work", path: "/tmp/work", icon: "folder" },
                         { name: "Notes", path: "/tmp/notes", icon: "folder" }
                     ]
@@ -1056,13 +974,13 @@ private slots:
 
             QQuickItem *placeLoader = loaderFor("PlaceMenu.qml");
             QQuickItem *driveLoader = loaderFor("DriveMenu.qml");
-            QPointer<QQuickItem> oldHomeRow = rowNamed("Documents");
-            QPointer<QQuickItem> oldPinRow = rowNamed("Work");
+            QPointer<QQuickItem> firstPinRow = rowNamed("Documents");
+            QPointer<QQuickItem> secondPinRow = rowNamed("Work");
             QPointer<QQuickItem> oldDriveRow = rowNamed("USB Drive");
-            QVERIFY(placeLoader && driveLoader && oldHomeRow && oldPinRow && oldDriveRow);
-            QTRY_VERIFY(oldHomeRow->y() > 0 && oldDriveRow->y() > oldHomeRow->y());
+            QVERIFY(placeLoader && driveLoader && firstPinRow && secondPinRow && oldDriveRow);
+            QTRY_VERIFY(firstPinRow->y() > 0 && oldDriveRow->y() > firstPinRow->y());
 
-            // 1. Open PlaceMenu (Home & Pinned) and DriveMenu via keyboard (Alt+Return);
+            // 1. Open PlaceMenu and DriveMenu via keyboard (Alt+Return);
             //    verify neither reparents onto the Repeater delegate and both stay in bounds.
             QVERIFY(QMetaObject::invokeMethod(sidebar, "focusSidebar"));
             sidebar->setProperty("cursor", 0);
@@ -1072,17 +990,17 @@ private slots:
             QVERIFY(placeMenu);
             QTRY_VERIFY(placeMenu->property("visible").toBool());
             QCOMPARE(placeMenu->property("parent").value<QQuickItem *>(), placeLoader);
-            QVERIFY(placeMenu->property("parent").value<QQuickItem *>() != oldHomeRow.data());
-            verifyBounds("PlaceMenu keyboard (home)", placeMenu);
+            QVERIFY(placeMenu->property("parent").value<QQuickItem *>() != firstPinRow.data());
+            verifyBounds("PlaceMenu keyboard (first pin)", placeMenu);
             QVERIFY(QMetaObject::invokeMethod(placeMenu, "close"));
             QTRY_VERIFY(!placeMenu->property("visible").toBool());
 
-            sidebar->setProperty("cursor", sidebar->property("pinnedAt").toInt());
+            sidebar->setProperty("cursor", sidebar->property("pinnedAt").toInt() + 1);
             QTest::keyClick(window, Qt::Key_Return, Qt::AltModifier);
             QTRY_VERIFY(placeMenu->property("visible").toBool());
             QCOMPARE(placeMenu->property("parent").value<QQuickItem *>(), placeLoader);
-            QVERIFY(placeMenu->property("parent").value<QQuickItem *>() != oldPinRow.data());
-            verifyBounds("PlaceMenu keyboard (pinned)", placeMenu);
+            QVERIFY(placeMenu->property("parent").value<QQuickItem *>() != secondPinRow.data());
+            verifyBounds("PlaceMenu keyboard (second pin)", placeMenu);
             QVERIFY(QMetaObject::invokeMethod(placeMenu, "close"));
             QTRY_VERIFY(!placeMenu->property("visible").toBool());
 
@@ -1101,8 +1019,8 @@ private slots:
             // 2. Rebuild all three Repeaters (as Places::refresh() does) and verify old
             //    delegates are destroyed while both menus survive with Loader parents intact.
             QVERIFY(QMetaObject::invokeMethod(mockPlaces.get(), "rebuild"));
-            QTRY_VERIFY(oldHomeRow.isNull());
-            QTRY_VERIFY(oldPinRow.isNull());
+            QTRY_VERIFY(firstPinRow.isNull());
+            QTRY_VERIFY(secondPinRow.isNull());
             QTRY_VERIFY(oldDriveRow.isNull());
             QVERIFY(!placeMenu.isNull() && !driveMenu.isNull());
             QCOMPARE(placeLoader->property("item").value<QObject *>(), placeMenu.data());
@@ -1127,12 +1045,12 @@ private slots:
             QVERIFY(QMetaObject::invokeMethod(driveMenu, "close"));
             QTRY_VERIFY(!driveMenu->property("visible").toBool());
 
-            QQuickItem *rebuiltHomeRow = rowNamed("Documents");
+            QQuickItem *rebuiltPinRow = rowNamed("Documents");
             QQuickItem *rebuiltDriveRow = rowNamed("USB Drive");
-            QVERIFY(rebuiltHomeRow && rebuiltDriveRow);
-            QTRY_VERIFY(rebuiltHomeRow->y() > 0 && rebuiltDriveRow->y() > rebuiltHomeRow->y());
+            QVERIFY(rebuiltPinRow && rebuiltDriveRow);
+            QTRY_VERIFY(rebuiltPinRow->y() > 0 && rebuiltDriveRow->y() > rebuiltPinRow->y());
 
-            const QPointF placeClick = rightClickRow(rebuiltHomeRow);
+            const QPointF placeClick = rightClickRow(rebuiltPinRow);
             QTRY_VERIFY(placeMenu->property("visible").toBool());
             QCOMPARE(placeMenu->property("parent").value<QQuickItem *>(), placeLoader);
             verifyBounds("PlaceMenu right-click after rebuild", placeMenu);
@@ -2721,8 +2639,8 @@ private slots:
                     function shiftHeld() { return win.shiftDown }
                 }
                 property QtObject places: QtObject {
+                    property var pinned: []
                     function unpin(p) {}
-                    function hideFromHome(p) {}
                 }
                 PlaceMenu {
                     id: menu
@@ -2730,7 +2648,7 @@ private slots:
                     onTrashRequested: (path) => win.trashed = win.trashed.concat([path])
                     onDeleteRequested: (path) => win.deleted = win.deleted.concat([path])
                 }
-                function openMenu(row) { menu.show(row, false, null, Qt.point(20, 20)) }
+                function openMenu(row) { menu.show(row, null, Qt.point(20, 20)) }
                 function lastItem() { return menu.itemAt(menu.count - 1) }
             }
         )", QUrl::fromLocalFile(sourceFolder() + "/PlaceMenuShiftTest.qml"));
@@ -2818,12 +2736,10 @@ private slots:
                         signal failed(string message)
                         signal mounted(string volume, string root, string identity, string volumeKey)
                         property string home: "/tmp"
-                        property var places: [{ name: "Docs", path: win.docsPath, icon: "folder" }]
-                        property var pinned: []
-                        property var views: []
+                        property var places: []
+                        property var pinned: [{ name: "Docs", path: win.docsPath, icon: "folder" }]
                         property var devices: []
                         function unpin(p) {}
-                        function hideFromHome(p) {}
                         function mount(volume, identity, volumeKey) {}
                     }
                     property QtObject plugins: QtObject {
@@ -2965,9 +2881,8 @@ private slots:
                         signal failed(string message)
                         signal mounted(string volume, string root, string identity, string volumeKey)
                         property string home: "/tmp"
-                        property var places: [{ name: "Documents", path: win.docsPath, icon: "folder" }]
-                        property var pinned: []
-                        property var views: [{ name: "Trash", path: "trash:", icon: "trash" }]
+                        property var places: [{ path: "trash:", icon: "trash" }]
+                        property var pinned: [{ name: "Documents", path: win.docsPath, icon: "folder" }]
                         property var devices: []
                         function mount(volume, identity, volumeKey) {}
                     }
@@ -3118,9 +3033,9 @@ private slots:
             import QtQuick
             QtObject {
                 property string home: "/tmp/home"
-                property var places: [{ name: "Documents", path: "/tmp/home/Documents", icon: "folder" }]
                 property var pinned: []
-                property var views: [
+                property var places: [
+                    { path: "/tmp/home", icon: "home" },
                     { path: "recent:", icon: "recent" },
                     { path: "/tmp/trash", icon: "trash" }
                 ]
@@ -3128,7 +3043,6 @@ private slots:
                 signal failed(string message)
                 signal mounted(string volume, string root, string identity, string volumeKey)
                 function unpin(path) {}
-                function hideFromHome(path) {}
                 function pin(path) { return "" }
                 function eject(path) {}
                 function mount(volume, identity, volumeKey) {}
@@ -3256,13 +3170,12 @@ private slots:
 
             // Keyboard shortcut on Recents opens beside the row; on Trash it does not.
             QVERIFY(QMetaObject::invokeMethod(sidebar, "focusSidebar"));
-            const int viewsAt = sidebar->property("viewsAt").toInt();
-            sidebar->setProperty("cursor", viewsAt + 1);
+            sidebar->setProperty("cursor", 2);
             QTest::keyClick(window, Qt::Key_Return, Qt::AltModifier);
             QCoreApplication::processEvents();
             QVERIFY(!recentMenu->property("visible").toBool());
 
-            sidebar->setProperty("cursor", viewsAt);
+            sidebar->setProperty("cursor", 1);
             QTest::keyClick(window, Qt::Key_F10, Qt::ShiftModifier);
             QTRY_VERIFY(recentMenu->property("visible").toBool());
             QVERIFY(QMetaObject::invokeMethod(recentMenu, "close"));
@@ -3870,11 +3783,10 @@ private slots:
                     signal mounted(string volume, string root, string identity, string volumeKey)
                     property var mounting: ({})
                     property string home: "/tmp/home"
-                    property var places: [
+                    property var places: []
+                    property var pinned: [
                         { name: "Documents", path: "/tmp/home/Documents", icon: "folder" }
                     ]
-                    property var pinned: []
-                    property var views: []
                     property var devices: [
                         { name: "USB Drive", path: "/run/media/me/USB", icon: "drive", release: "eject", free: 2 * 1024 * 1024 * 1024, identity: "usb-1" },
                         { name: "Backup", path: "", icon: "drive", release: "", free: -1, identity: "disk-1", volume: "/org/freedesktop/UDisks2/block_devices/sda1" }
@@ -3885,7 +3797,6 @@ private slots:
                     }
                     function eject(path, identity) {}
                     function unpin(path) {}
-                    function hideFromHome(path) {}
                 }
                 property QtObject plugins: QtObject {
                     property var sections: []

@@ -1,18 +1,15 @@
 import QtQuick
 
-// The menu of a folder in the sidebar's Home or Pinned section: Rename…,
-// Hide (taking it out of Home, until Show in Home in its own menu puts it
-// back) or Unpin, and Trash, which with Shift held becomes Delete… (for
-// good, after asking).
+// The menu of a folder pinned in the sidebar: Rename…, Unpin, Move Up and
+// Move Down among the pins, and Trash, which with Shift held becomes
+// Delete… (for good, after asking).
 FolioMenu {
     id: menu
     trackShift: true
 
-    // The sidebar's row for the folder: {name, path}, and whether it's
-    // pinned rather than one of home's own.
+    // The sidebar's row for the folder: {name, path}.
     property var place: ({})
-    property bool pinned: false
-    readonly property int pinIndex: pinned ? places.pinned.findIndex(pin => pin.path === place.path) : -1
+    readonly property int pinIndex: places.pinned.findIndex(pin => pin.path === place.path)
 
     signal renameRequested(string path)
     signal trashRequested(string path)
@@ -23,9 +20,8 @@ FolioMenu {
     // beside the row, with its first entry already highlighted. When opened
     // via Shift+F10, ignore the Shift key that opened the menu until it is
     // released and pressed again.
-    function show(row, isPinned, near, at, ignoreInitialShift) {
+    function show(row, near, at, ignoreInitialShift) {
         place = row
-        pinned = isPinned
         syncShift(ignoreInitialShift)
         openAt(near, at)
         currentIndex = 0
@@ -36,17 +32,17 @@ FolioMenu {
         onTriggered: menu.renameRequested(menu.place.path)
     }
     FolioMenuItem {
-        text: menu.pinned ? qsTr("Unpin") : qsTr("Hide")
-        onTriggered: menu.pinned ? places.unpin(menu.place.path) : places.hideFromHome(menu.place.path)
+        text: qsTr("Unpin")
+        onTriggered: places.unpin(menu.place.path)
     }
     FolioMenuItem {
-        shown: menu.pinned && places.pinned.length > 1
+        shown: places.pinned.length > 1
         enabled: menu.pinIndex > 0
         text: qsTr("Move Up")
         onTriggered: menu.movePinRequested(menu.place.path, places.pinned[menu.pinIndex - 1].path)
     }
     FolioMenuItem {
-        shown: menu.pinned && places.pinned.length > 1
+        shown: places.pinned.length > 1
         enabled: menu.pinIndex >= 0 && menu.pinIndex < places.pinned.length - 1
         text: qsTr("Move Down")
         onTriggered: menu.movePinRequested(menu.place.path, places.pinned[menu.pinIndex + 1].path)

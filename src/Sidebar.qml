@@ -4,7 +4,7 @@ import QtQuick.Controls
 import QtQuick.Layouts
 import "Format.js" as Format
 
-// Home's folders, pinned folders, views, drives and plugins' sections. The one holding the current folder stays lit while you
+// Home, Recents and Trash, pinned folders, drives and plugins' sections. The one holding the current folder stays lit while you
 // dig into it, so you always know which root you're under.
 Rectangle {
     id: sidebar
@@ -80,13 +80,21 @@ Rectangle {
     // included), so the pin box shows.
     property int dropHovers: 0
     readonly property bool dragging: drop.containsDrag || dropHovers > 0 || pinDrop.containsDrag
+    // What each of Folio's own places is called, by its icon.
+    function placeName(icon) {
+        switch (icon) {
+        case "home": return qsTr("Home")
+        case "recent": return qsTr("Recents")
+        case "trash": return qsTr("Trash")
+        }
+        return ""
+    }
     // Each plugin section's rows, then the row for its view.
     function sectionRows(section) { return section.view ? section.rows.concat([section.view]) : section.rows }
     readonly property var pluginRows: plugins.sections.reduce((all, section) => all.concat(sectionRows(section)), [])
-    readonly property var rows: [].concat(places.places, places.pinned, places.views, places.devices, pluginRows)
+    readonly property var rows: [].concat(places.places, places.pinned, places.devices, pluginRows)
     readonly property int pinnedAt: places.places.length
-    readonly property int viewsAt: pinnedAt + places.pinned.length
-    readonly property int devicesAt: viewsAt + places.views.length
+    readonly property int devicesAt: pinnedAt + places.pinned.length
     readonly property int pluginsAt: devicesAt + places.devices.length
     // Where a plugin section's rows start in `rows`.
     function sectionAt(index) {
@@ -141,7 +149,7 @@ Rectangle {
     // A pinned folder is unpinned, a plugin's item taken off the sidebar.
     Keys.onDeletePressed: {
         const row = rows[cursor]
-        if (cursor >= pinnedAt && cursor < viewsAt)
+        if (cursor >= pinnedAt && cursor < devicesAt)
             places.unpin(row.path)
         else if (row && row.forgettable)
             plugins.forget(row.plugin, row.id)
@@ -149,28 +157,25 @@ Rectangle {
     // Rows taken away under the keyboard leave it on the last one.
     onRowsChanged: cursor = Math.max(0, Math.min(cursor, rows.length - 1))
 
-    // Alt+⏎ (or the Menu key) on a drive, a folder of Home or Pinned, or
-    // Recents opens its menu beside it; the files' menu stands aside for it.
+    // Alt+⏎ (or the Menu key) on a drive, a pinned folder or Recents opens
+    // its menu beside it; the files' menu stands aside for it.
     readonly property var keyedDrive: activeFocus && cursor >= devicesAt && cursor < pluginsAt
                                       ? driveRows.itemAt(cursor - devicesAt) : null
-    readonly property var keyedPlace: !activeFocus ? null
-                                    : cursor < pinnedAt ? homeRows.itemAt(cursor)
-                                    : cursor < viewsAt ? pinRows.itemAt(cursor - pinnedAt) : null
-    readonly property var keyedView: activeFocus && cursor >= viewsAt && cursor < devicesAt
-                                    ? viewRows.itemAt(cursor - viewsAt)
-                                    : null
+    readonly property var keyedPin: activeFocus && cursor >= pinnedAt && cursor < devicesAt
+                                    ? pinRows.itemAt(cursor - pinnedAt) : null
+    readonly property var keyedRecents: activeFocus && cursor < pinnedAt && rows[cursor]?.icon === "recent"
+                                        ? placeRows.itemAt(cursor) : null
     function menuKey(event) {
         return ((event.key === Qt.Key_Return || event.key === Qt.Key_Enter) && (event.modifiers & Qt.AltModifier))
             || event.key === Qt.Key_Menu || (event.key === Qt.Key_F10 && (event.modifiers & Qt.ShiftModifier))
     }
     Keys.onShortcutOverride: (event) => event.accepted = menuKey(event) &&
-        (keyedDrive !== null || keyedPlace !== null ||
-         (keyedView !== null && keyedView.modelData.icon === "recent"))
+        (keyedDrive !== null || keyedPin !== null || keyedRecents !== null)
     // Return has its own handler, which Keys calls before this one.
     Keys.onPressed: (event) => event.accepted = openDriveMenu(event)
-    function showPlaceMenu(row, isPinned, near, at, openedWithShift) {
+    function showPlaceMenu(row, near, at, openedWithShift) {
         placeMenuLoader.active = true
-        placeMenuLoader.item.show(row, isPinned, near, at, openedWithShift === true)
+        placeMenuLoader.item.show(row, near, at, openedWithShift === true)
     }
     function showDriveMenu(row, near, at) {
         driveMenuLoader.active = true
@@ -181,11 +186,11 @@ Rectangle {
             return false
         if (keyedDrive)
             showDriveMenu(keyedDrive.modelData, keyedDrive)
-        else if (keyedPlace)
-            showPlaceMenu(keyedPlace.modelData, cursor >= pinnedAt, keyedPlace, null,
+        else if (keyedPin)
+            showPlaceMenu(keyedPin.modelData, keyedPin, null,
                           event.key === Qt.Key_F10 && !!(event.modifiers & Qt.ShiftModifier))
-        else if (keyedView && keyedView.modelData.icon === "recent")
-            showRecentMenu(keyedView)
+        else if (keyedRecents)
+            showRecentMenu(keyedRecents)
         else
             return false
         return true
@@ -225,7 +230,7 @@ Rectangle {
         return null
     }
     function movePin(path, destination) {
-        const keepCursor = cursor >= pinnedAt && cursor < viewsAt && rows[cursor]?.path === path
+        const keepCursor = cursor >= pinnedAt && cursor < devicesAt && rows[cursor]?.path === path
         if (!places.movePin(path, destination) || !keepCursor)
             return
         const at = places.pinned.findIndex(pin => pin.path === path)
@@ -260,7 +265,7 @@ Rectangle {
     readonly property string activePath: {
         let best = ""
         const here = sidebar.target.path
-        for (const list of [places.places, places.pinned, places.views, places.devices,
+        for (const list of [places.places, places.pinned, places.devices,
                             plugins.sections.filter(section => section.view).map(section => section.view)]) {
             for (const p of list) {
                 if (p.path && p.path !== "/" && (here === p.path || here.startsWith(p.path + "/")) && p.path.length > best.length)
@@ -491,32 +496,25 @@ Rectangle {
             width: sidebar.width - 24
             spacing: 1
 
-            // The section's label is home itself: click it to go there.
-            SectionLabel {
-                Layout.topMargin: 0
-                text: qsTr("Home")
-                color: sidebar.target.path === places.home ? theme.accent
-                     : homeHover.hovered && InputMode.pointer ? theme.foreground : theme.secondaryForeground
-                Accessible.role: Accessible.Button
-                HoverHandler { id: homeHover; cursorShape: Qt.PointingHandCursor }
-                TapHandler { onTapped: sidebar.go(places.home) }
-            }
+            // Folio's own places, in the order places.cpp gives them.
             Repeater {
-                id: homeRows
+                id: placeRows
                 model: places.places
                 PlaceRow {
-                    id: homeRow
+                    id: placeRow
                     required property var modelData
                     required property int index
                     rowIndex: index
-                    dropPath: modelData.path
-                    text: modelData.name
+                    dropPath: modelData.icon === "home" ? modelData.path : ""
+                    dropTrashes: modelData.icon === "trash"
+                    text: sidebar.placeName(modelData.icon)
                     glyph: modelData.icon
                     active: sidebar.activePath === modelData.path
                     onClicked: sidebar.go(modelData.path)
                     TapHandler {
                         acceptedButtons: Qt.RightButton
-                        onTapped: (point) => sidebar.showPlaceMenu(homeRow.modelData, false, null, point.scenePosition)
+                        enabled: placeRow.modelData.icon === "recent"
+                        onTapped: (point) => sidebar.showRecentMenu(null, point.scenePosition)
                     }
                 }
             }
@@ -569,7 +567,7 @@ Rectangle {
                     }
                     TapHandler {
                         acceptedButtons: Qt.RightButton
-                        onTapped: (point) => sidebar.showPlaceMenu(pinRow.modelData, true, null, point.scenePosition)
+                        onTapped: (point) => sidebar.showPlaceMenu(pinRow.modelData, null, point.scenePosition)
                     }
                 }
             }
@@ -599,29 +597,6 @@ Rectangle {
                                 sidebar.target.showMessage(problem)
                         }
                         drop.accept(drop.supportedActions & Qt.LinkAction ? Qt.LinkAction : drop.proposedAction)
-                    }
-                }
-            }
-
-            // Views: lists that aren't a folder of their own.
-            SectionLabel { text: qsTr("Views") }
-            Repeater {
-                id: viewRows
-                model: places.views
-                PlaceRow {
-                    id: viewRow
-                    required property var modelData
-                    required property int index
-                    rowIndex: sidebar.viewsAt + index
-                    dropTrashes: modelData.icon === "trash"
-                    text: modelData.icon === "trash" ? qsTr("Trash") : qsTr("Recents")
-                    glyph: modelData.icon
-                    active: sidebar.activePath === modelData.path
-                    onClicked: sidebar.go(modelData.path)
-                    TapHandler {
-                        acceptedButtons: Qt.RightButton
-                        enabled: viewRow.modelData.icon === "recent"
-                        onTapped: (point) => sidebar.showRecentMenu(null, point.scenePosition)
                     }
                 }
             }

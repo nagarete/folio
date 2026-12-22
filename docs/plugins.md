@@ -336,7 +336,7 @@ listed. They fill its section, its view and its submenus.
 | `open` | What opening it does (see [Opening an item](#opening-an-item)). An item without one is only a target in its plugin's submenus. |
 
 **`places`** puts a status, or another icon, on sidebar rows Folio already
-has: Home's folders, pinned folders and drives. `path` may start with `~`.
+has: Home, pinned folders and drives. `path` may start with `~`.
 `status` is a word or two, shown quietly at the row's end and translated;
 `tone` colors it: `quiet` (the default), `warning` (the theme's yellow) or
 `error` (its red). Leave `status` out when there's nothing worth saying; up
@@ -558,7 +558,7 @@ Taildrop.
 Linux, macOS or Windows machine as the item shown under [Polling](#polling);
 `send` runs `tailscale file cp "$@" "$FOLIO_TARGET:"`.
 
-**dropbox** marks the Dropbox folder in Home with Dropbox's mark and its sync
+**dropbox** marks the Dropbox folder, when it's pinned, with Dropbox's mark and its sync
 status, gets share links, and says in the details column how a file in it
 stands.
 

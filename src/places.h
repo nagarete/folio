@@ -20,15 +20,14 @@ struct FolioBookmark {
     QString label;
 };
 
-// The sidebar's own rows: the user's places, pinned folders, views and
-// drives (plugins add the rest). Each list is small, so it is handed to QML
+// The sidebar's own rows: Folio's places (Home, Recents, Trash), pinned
+// folders and drives (plugins add the rest). Each list is small, so it is handed to QML
 // as plain maps rather than a model.
 class Places : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString home READ home CONSTANT)
-    Q_PROPERTY(QVariantList places READ places NOTIFY changed)
+    Q_PROPERTY(QVariantList places READ places CONSTANT)
     Q_PROPERTY(QVariantList pinned READ pinned NOTIFY changed)
-    Q_PROPERTY(QVariantList views READ views NOTIFY changed)
     Q_PROPERTY(QVariantList devices READ devices NOTIFY changed)
     Q_PROPERTY(QVariantMap mounting READ mounting NOTIFY mountingChanged)
 
@@ -40,7 +39,6 @@ public:
     QString home() const { return m_home; }
     QVariantList places() const { return m_places; }
     QVariantList pinned() const { return m_pinned; }
-    QVariantList views() const { return m_views; }
     QVariantList devices() const { return m_devices; }
     QVariantMap mounting() const;
 
@@ -56,15 +54,8 @@ public:
     // Moves a pin to the row occupied by another pin.
     Q_INVOKABLE bool movePin(const QString &path, const QString &destination);
 
-    // Home's folders can be left out of its section (Hide in the sidebar's
-    // menu) and put back (Show in Home in the folder's own menu, in home).
-    // Kept by name in ~/.config/folio/hidden-in-home, a JSON array.
-    Q_INVOKABLE void hideFromHome(const QString &path);
-    Q_INVOKABLE void showInHome(const QString &path);
-    Q_INVOKABLE bool hiddenFromHome(const QString &path) const;
-    // A folder renamed: its pin (and pins under it), or its place among those
-    // hidden from Home, follows it to its new name. Saving either failing says
-    // so (failed).
+    // A folder renamed: its pin (and pins under it) follows it to its new
+    // name. Saving that failing says so (failed).
     Q_INVOKABLE void renamed(const QString &from, const QString &to);
 
     // Lets go of the drive at `path`: ejects it when it can be (so a stick
@@ -133,7 +124,6 @@ signals:
 
 private:
     friend class PlacesDisksTests;
-    void refreshPlaces();
     void refreshDevices();
     // Every mount and its free space, read off the UI thread: reading them
     // asks each filesystem, and a network one (an NFS or SMB server that's
@@ -154,16 +144,14 @@ private:
     QString bookmarksPath() const;
     QString legacyBookmarksPath() const;
     QString configPath() const;
-    QString hiddenPath() const;
-    QStringList readHidden() const;
-    bool writeHidden(const QStringList &names);
+    QHash<QString, QString> folderIcons() const;
     QList<FolioBookmark> readBookmarks(bool *ok = nullptr, bool *fromLegacy = nullptr) const;
     bool writeBookmarks(const QList<FolioBookmark> &bookmarks);
     QString userDirectory(int location, const QString &fallback) const;
 
     QString m_home;
     bool m_realHome;
-    QVariantList m_places, m_pinned, m_views, m_devices;
+    QVariantList m_places, m_pinned, m_devices;
     QVariantList m_drives, m_phones;
     // GIO's phones and cameras, watched only for the real home; tests
     // hand in a stand-in.
@@ -178,8 +166,6 @@ private:
     // The last phone request made; each gets the next number.
     quint64 m_phoneRequests = 0;
     bool m_bookmarkImportFailureReported = false;
-    // The names of home's folders left out of its section.
-    QStringList m_hidden;
     QTimer m_poll;
     QFutureWatcher<QList<Mount>> m_mounts;
     // Another refresh was asked for while one was reading.
