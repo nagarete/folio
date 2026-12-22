@@ -347,6 +347,20 @@ static FileOps::Step identified(FileOps::Step step) {
     return step;
 }
 
+// Where the items of `steps` went, as each step leaves them: nowhere for a
+// copy, or what's in the trash.
+static ItemMoves movesOf(const QList<FileOps::Step> &steps) {
+    ItemMoves moves;
+    for (const FileOps::Step &step : steps) {
+        if (step.folder && !step.into.isEmpty())
+            moves << (step.gone ? ItemMove{ItemMove::Merged, step.path, step.into}
+                                : ItemMove{ItemMove::Unmerged, step.into, step.path});
+        else if (!step.folder && !step.trash)
+            moves << ItemMove{ItemMove::Whole, step.other, step.path};
+    }
+    return moves;
+}
+
 // Restores an item's modified time without following links. Best-effort: some
 // drives (FAT, FUSE/GVfs) reject timestamp updates, and a move should still
 // succeed there.
@@ -730,6 +744,7 @@ static bool merge(const QString &from, const QString &to, bool move, QString *er
         removed.device = before.st_dev;
         removed.inode = before.st_ino;
         removed.type = before.st_mode & S_IFMT;
+        removed.into = to;
         *steps << removed;
     }
     return true;
@@ -1311,6 +1326,8 @@ struct Outcome {
     QList<FileOps::Step> steps;
     // Undoing, how many changes are left that weren't undone.
     qsizetype left = 0;
+    // Undoing, where items went, even those of a step stopped partway.
+    ItemMoves moves;
 };
 }
 
@@ -1356,6 +1373,8 @@ void FileOps::startTransfer(const QStringList &paths, const QString &folder, Mod
             if (releaseClipboard && result.error.isEmpty() && !job.cancelled
                 && pathsFrom(QGuiApplication::clipboard()->mimeData(), &cut) == paths && cut)
                 QGuiApplication::clipboard()->clear();
+            // Whatever its first item did, a drop moves those on this drive.
+            tellMoved(movesOf(result.steps));
             if (!result.steps.isEmpty())
                 remember({duplicating ? Duplicating : moving ? Moving : Copying, name, int(result.made.size()),
                           result.steps});
@@ -2282,6 +2301,7 @@ QString FileOps::rename(const QString &path, const QString &name) {
                                   : tr("Couldn't rename %1.").arg(info.fileName());
     remember({Renaming, info.fileName(), 1, {identified({false, destination, path})}});
     emit renamed(path, destination);
+    tellMoved({{ItemMove::Whole, path, destination}});
     emit done(info.absolutePath(), clean);
     return {};
 }
@@ -2520,6 +2540,11 @@ static bool flip(FileOps::Step &step, QString *error, FileOps::Job *job, QList<F
     return true;
 }
 
+void FileOps::tellMoved(const ItemMoves &moves) {
+    if (!moves.isEmpty())
+        emit moved(moves);
+}
+
 void FileOps::undo() {
     step(true);
 }
@@ -2554,9 +2579,11 @@ void FileOps::step(bool undoing) {
             result.left = steps.size();
             QList<Step> moved;
             while (result.left > 0 && !job.cancelled && flip(steps[result.left - 1], &result.error, &job, &moved)) {
+                result.moves << movesOf({steps[result.left - 1]});
                 --result.left;
                 ++job.done;
             }
+            result.moves << movesOf(moved);
             // What went back into a folder made again changed it.
             for (qsizetype i = result.left; i < steps.size(); ++i)
                 if (steps[i].folder && !steps[i].gone)
@@ -2591,6 +2618,7 @@ void FileOps::step(bool undoing) {
                 sayStopped(job);
             else
                 emit notice(didMessage(change, undoing));
+            tellMoved(result.moves);
             // A rename undone or redone moves the item back or on again;
             // each flipped step is now at `path`, from `other`.
             if (change.kind == Renaming)

@@ -32,6 +32,7 @@
 #include "kineticscroll.h"
 #include "places.h"
 #include "plugins.h"
+#include "stars.h"
 #include "previewer.h"
 #include "resident.h"
 #include "theme.h"
@@ -260,6 +261,7 @@ static void setUp(QGuiApplication &app) {
     // What Properties reads of the items it shows.
     qmlRegisterType<Inspection>("Folio", 1, 0, "Inspection");
     InputMode::registerQml();
+    Stars::registerQml();
 }
 
 // `folio preview [--hidden] [--folders-first] [--sort name|kind|modified|oldest|size] [--follow] FILE`:

@@ -199,7 +199,7 @@ Rectangle {
             // every folder below for what's typed, as / does over the folder.
             Keys.onPressed: (event) => {
                 if (bar.narrowing && event.text === "/") {
-                    if (backend.path !== "recent:")
+                    if (backend.path !== "recent:" && backend.path !== "starred:")
                         bar.search()
                     event.accepted = true
                 }

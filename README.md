@@ -6,7 +6,7 @@ Files (`folio`) is Omarchy's file manager. It's one quiet window that follows yo
 
 - **Three views**: Finder-style columns, a list that opens folders in place as a tree, and a grid with real previews. Ctrl+1/2/3 switches.
 - **Space previews** pictures, video, audio, PDFs, text and Markdown at full size, and the names inside archives, in their own window.
-- **The sidebar** starts with Home, Recents and Trash with restore, then the folders you pin, your drives, phones and cameras, and the machines on your tailnet, which open over SFTP.
+- **The sidebar** starts with Home, Recents, Starred files and Trash with restore, then the folders you pin, your drives, phones and cameras, and the machines on your tailnet, which open over SFTP.
 - **Right-click** (or Alt+Enter) to open with another app, rename, see Properties (size, dates, owner, permissions), duplicate, compress, share by Dropbox link, Taildrop or LocalSend, and delete. Copy and paste work with other apps, and nothing is ever overwritten.
 - **Split** the window in two with Ctrl+Alt+N to move things between folders.
 - **Plugins** add sidebar sections, Share entries and views; Tailscale, Dropbox and LocalSend are plugins too. [docs/plugins.md](docs/plugins.md) shows how to write one.
@@ -29,6 +29,7 @@ Files (`folio`) is Omarchy's file manager. It's one quiet window that follows yo
 | F2, Delete | Rename, move to the trash |
 | Ctrl+I | Properties: size, dates, owner, permissions |
 | Ctrl+Shift+N | New folder |
+| Ctrl+D | Star or unstar |
 | Ctrl+P | Pin the folder |
 | Ctrl+N, Ctrl+Alt+N | New window, split |
 | Tab, Shift+Tab | Sidebar, panes and details |

@@ -58,6 +58,9 @@ public:
     void setPlugins(Plugins *plugins);
     // Drives are called what the sidebar calls them.
     void setPlaces(Places *places);
+    // Starred lists files from anywhere, so nothing there is watched: it's
+    // read again when a star changes, or a drive or phone comes or goes.
+    void rereadStarred();
     // Opening an archive extracts it beside itself, as this window's work.
     void setFileOps(FileOps *fileOps) { m_fileOps = fileOps; }
 

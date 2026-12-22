@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import Folio 1.0
 
 // One folder pane: its path bar, problems banner and the files (grid,
 // list or columns), with its own menu and dialogs. A window
@@ -201,6 +202,14 @@ FocusScope {
     // A place picked in the sidebar: the columns start at it.
     function startAt(path) { if (view.item && view.item.startAt) view.item.startAt(path) }
 
+    // Stars the items, or takes their stars away when all have one.
+    function toggleStar(paths) {
+        const problem = Stars.toggle(paths)
+        if (problem.length > 0)
+            backend.showMessage(problem)
+    }
+    readonly property bool inStarred: backend.path === "starred:"
+
     // Pins a folder to the sidebar, or unpins it when it's pinned already.
     function togglePin(target) {
         if (places.isPinned(target)) {
@@ -259,7 +268,7 @@ FocusScope {
                 pathBar.endSearch()
         }
     }
-    Shortcut { sequence: "/"; enabled: pane.paneKeys && backend.path !== "recent:"; onActivated: pathBar.search() }
+    Shortcut { sequence: "/"; enabled: pane.paneKeys && backend.path !== "recent:" && !pane.inStarred; onActivated: pathBar.search() }
     // The right-click menu from the keyboard, beside the selected item.
     function showKeyFileMenu(openedWithShift) {
         const anchor = view.item && view.item.menuAnchor ? view.item.menuAnchor() : null
@@ -267,6 +276,7 @@ FocusScope {
     }
     Shortcut { sequences: ["Alt+Return", "Alt+Enter", "Menu"]; enabled: pane.keys; onActivated: pane.showKeyFileMenu(false) }
     Shortcut { sequence: "Shift+F10"; enabled: pane.keys; onActivated: pane.showKeyFileMenu(true) }
+    Shortcut { sequence: "Ctrl+D"; autoRepeat: false; enabled: pane.fileKeys && !pane.inTrash; onActivated: pane.toggleStar(pane.selectedPaths()) }
     Shortcut { sequence: "Ctrl+Shift+D"; enabled: pane.fileKeys && !pane.inTrash; onActivated: if (pane.current.path) fileOps.duplicate(pane.current.path) }
     Shortcut { sequences: [StandardKey.New]; enabled: pane.paneKeys; onActivated: backend.newWindow() }
     Shortcut { sequence: "Ctrl+Shift+N"; enabled: pane.fileKeys && !pane.inTrash; onActivated: pane.openNewFolder(backend.path) }
@@ -407,7 +417,7 @@ FocusScope {
         // at once, not at its next look in 15 seconds.
         // And the folders shown are counted again: what was put in one
         // isn't a change to this folder, which lists it.
-        function onJobFinished() { places.refresh(); backend.folder.recount() }
+        function onJobFinished() { places.refresh(); pane.inStarred ? backend.folder.reload() : backend.folder.recount() }
         // A drive about to be formatted or burned is left first, by every
         // pane, and the sidebar shows it as it is afterwards.
         function onReleasing(root) { places.leave(root) }
@@ -492,6 +502,7 @@ FocusScope {
         function onDeleteRequested(paths) { pane.confirmDelete(paths) }
         function onEmptyTrashRequested() { pane.emptyTrash() }
         function onPinRequested(path) { pane.togglePin(path) }
+        function onStarRequested(paths) { pane.toggleStar(paths) }
         function onBurnRequested(path, drive) { pane.confirmBurn(path, drive) }
         function onOpenWithRequested(path, mime) { pane.openOpenWith(path, mime) }
         function onPropertiesRequested(paths) { pane.openProperties(paths) }

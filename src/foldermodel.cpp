@@ -1,5 +1,7 @@
 #include "foldermodel.h"
 #include "fileops.h"
+#include "starredlist.h"
+#include "stars.h"
 
 #include <QCache>
 #include <QCollator>
@@ -115,9 +117,9 @@ QString FolderModel::cacheKey() const {
 }
 
 void FolderModel::remember() {
-    // Search results are a moment's question, and Recents can be cleared or
-    // updated from another pane/process, so neither is cached across visits.
-    if (!m_query.isEmpty() || m_path == recentPath())
+    // Search results are a moment's question, and Recents and Starred can be
+    // changed from another pane/process, so none is cached across visits.
+    if (!m_query.isEmpty() || m_path == recentPath() || m_path == starredPath())
         return;
     // The folder's own items: what's opened in place is closed on coming
     // back.
@@ -430,6 +432,8 @@ void FolderModel::loadPath() {
                 m_watcher.addPath(file);
             else if (const QString desktop = desktopRecentFile(); QFileInfo::exists(desktop))
                 m_watcher.addPath(desktop);
+        } else if (m_path == starredPath()) {
+            // Told of each change by Stars, which watches its file.
         } else {
             m_watcher.addPath(m_path);
         }
@@ -1596,6 +1600,19 @@ QVector<FolderModel::Entry> FolderModel::listRecent(const QString &xbel, bool sh
     return entries;
 }
 
+QVector<FolderModel::Entry> FolderModel::listStarred(const QString &file, bool showHidden, const QString &sort,
+                                                     const std::function<bool()> &stop, const QLocale &locale,
+                                                     bool foldersFirst) {
+    const QStringList paths = Stars::read(file);
+    // One that's gone, or on a drive or phone that's away, isn't shown.
+    QVector<Entry> entries = StarredList::read(paths, stop);
+    // After, so windows showing hidden files and not share one answer.
+    if (!showHidden)
+        entries.removeIf([](const Entry &entry) { return entry.name.startsWith('.'); });
+    sortEntries(entries, sort, locale, foldersFirst);
+    return entries;
+}
+
 QVector<FolderModel::Entry> FolderModel::listItems(const QVariantList &items, const QString &query) {
     QVector<Entry> entries;
     for (const QVariant &item : items) {
@@ -1947,6 +1964,12 @@ int FolderModel::itemCount(const QString &folder, bool showHidden, const std::fu
 }
 
 void FolderModel::reload() {
+    if (m_path == starredPath())
+        StarredList::askAgain();
+    relist();
+}
+
+void FolderModel::relist() {
     if (m_path.isEmpty())
         return;
     const quint64 generation = ++m_generation;
@@ -1965,7 +1988,7 @@ void FolderModel::reload() {
     const QStringList filter = m_filter;
     const QStringList expanded = expandable() ? QStringList(m_expanded.begin(), m_expanded.end()) : QStringList();
     // A search of a folder shows its matches as they're found.
-    if (!query.isEmpty() && path != recentPath() && !isPluginView(path) && !isTrash(path)) {
+    if (!query.isEmpty() && !isView(path) && !isTrash(path)) {
         searchHere(generation);
         return;
     }
@@ -2008,7 +2031,9 @@ void FolderModel::reload() {
         countFolders(generation, std::exchange(m_recountAll, false));
     });
     const QString recentXbel = path == recentPath() ? recentFile() : QString();
-    watcher->setFuture(QtConcurrent::run(&FolderModel::listingPool(), [path, recentXbel, showHidden, sort, foldersFirst, query, items, filter, expanded, latest, generation, locale] {
+    const QString starredFile = path == starredPath() ? Stars::defaultFile() : QString();
+    QThreadPool &pool = path == starredPath() ? StarredList::pool() : listingPool();
+    watcher->setFuture(QtConcurrent::run(&pool, [path, recentXbel, starredFile, showHidden, sort, foldersFirst, query, items, filter, expanded, latest, generation, locale] {
         QString error;
         const auto overtaken = [&] { return *latest != generation; };
         // Finding the drives' trash looks over every mount, so it's done here,
@@ -2017,6 +2042,7 @@ void FolderModel::reload() {
         auto entries = isPluginView(path) ? listItems(items, query)
                      : isTrash(path) ? listTrash(trashDirs, query, showHidden, sort, overtaken, 1000, locale, filter, foldersFirst)
                      : path == recentPath() ? listRecent(recentXbel, showHidden, 200, overtaken)
+                     : path == starredPath() ? listStarred(starredFile, showHidden, sort, overtaken, locale, foldersFirst)
                      : list(path, showHidden, sort, &error, overtaken, locale, foldersFirst);
         const CompiledFilter compiledFilter(filter);
         if (!isPluginView(path) && !compiledFilter.empty)

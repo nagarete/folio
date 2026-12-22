@@ -20,7 +20,7 @@ struct FolioBookmark {
     QString label;
 };
 
-// The sidebar's own rows: Folio's places (Home, Recents, Trash), pinned
+// The sidebar's own rows: Folio's places (Home, Recents, Starred, Trash), pinned
 // folders and drives (plugins add the rest). Each list is small, so it is handed to QML
 // as plain maps rather than a model.
 class Places : public QObject {

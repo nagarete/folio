@@ -120,6 +120,9 @@ public:
     void classBegin() override;
     void componentComplete() override;
     Q_INVOKABLE void reload();
+    // Lists again what a slow mount has answered since, without asking it
+    // again (see StarredList), as reload() does.
+    void relist();
     Q_INVOKABLE void recount();
     Q_INVOKABLE QVariantMap get(int row) const;
     Q_INVOKABLE int indexOf(const QString &name) const;
@@ -183,6 +186,12 @@ public:
     // The Recents view: a path that isn't a folder, listing recently used files.
     static QString recentPath() { return QStringLiteral("recent:"); }
     static QString recentFile();
+    // The Starred view: the starred files and folders that are there (see
+    // Stars), from wherever they are.
+    static QString starredPath() { return QStringLiteral("starred:"); }
+    static QVector<Entry> listStarred(const QString &file, bool showHidden, const QString &sort,
+                                      const std::function<bool()> &stop = {}, const QLocale &locale = QLocale(),
+                                      bool foldersFirst = false);
     // Record a file Folio successfully opened, in the app-owned Recents list.
     static bool recordRecent(const QString &path);
     // Same, queued off the UI thread and canceled if clearRecent() runs first.
@@ -204,8 +213,8 @@ public:
                                     const QString &sort, const std::function<bool()> &stop = {}, int limit = 1000,
                                     const QLocale &locale = QLocale(), const QStringList &filter = {},
                                     bool foldersFirst = false);
-    // Recents and plugins' views: lists of their own, not folders.
-    static bool isView(const QString &path) { return path == recentPath() || isPluginView(path); }
+    // Recents, Starred and plugins' views: lists of their own, not folders.
+    static bool isView(const QString &path) { return path == recentPath() || path == starredPath() || isPluginView(path); }
     static QString kindForMime(const QString &mime, const QString &extension = {});
     // Refines `currentKind` from a content-sniffed MIME type, keeping a specific
     // extension-derived kind when sniffing only yields a generic kind ("text" or "other").
