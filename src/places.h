@@ -45,6 +45,9 @@ public:
     QVariantMap mounting() const;
 
     Q_INVOKABLE void refresh();
+    // While no window is open nothing is polled.
+    void rest();
+    void wake();
 
     // Pins live in Folio's own JSON bookmark file. On first use, existing GTK
     // bookmarks are imported without changing the source. Returns an empty
@@ -181,6 +184,7 @@ private:
     // The names of home's folders left out of its section.
     QStringList m_hidden;
     QTimer m_poll;
+    bool m_resting = false;
     QFutureWatcher<QList<Mount>> m_mounts;
     // Another refresh was asked for while one was reading.
     bool m_rereadMounts = false;

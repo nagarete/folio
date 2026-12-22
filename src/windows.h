@@ -36,6 +36,9 @@ public:
     Backend *open(const QString &folder, const QString &select = {}, QObject *chooser = nullptr,
                   const QString &parentWindow = {});
 
+    // Closes every window, as its close button would.
+    void closeAll();
+
     // The most recently opened window.
     Backend *latest() const;
 
@@ -44,6 +47,12 @@ public:
     // put on the right.
     Q_INVOKABLE QObject *openSplit(QObject *window, const QString &folder);
     Q_INVOKABLE void closeSplit(QObject *window);
+
+signals:
+    // The first window opens, any window closes, and the last one has.
+    void opened();
+    void closed();
+    void emptied();
 
 private:
     struct Pane {

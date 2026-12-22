@@ -47,6 +47,31 @@ class PluginsTests : public FolioTestBase {
     Q_OBJECT
 
 private slots:
+    void pluginsArePolledOnlyWhileAWindowIsOpen()
+    {
+        QTemporaryDir folder;
+        const QString polls = folder.filePath("polls");
+        QVERIFY(QDir(folder.path()).mkdir("tick"));
+        write(folder.filePath("tick/manifest.json"),
+              R"({"folio": 1, "poll": {"command": ["./poll"], "every": 5}, "section": {"title": "Tick"}})");
+        write(folder.filePath("tick/poll"),
+              QString("#!/bin/sh\necho >>'%1'\necho '{\"items\": [{\"id\": \"a\", \"name\": \"A\"}]}'\n").arg(polls).toUtf8());
+        QVERIFY(QFile::setPermissions(folder.filePath("tick/poll"), QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner));
+        const auto count = [&] { return QFileInfo(polls).size(); };
+
+        Plugins plugins("en", {folder.path()}, folder.filePath("folio.conf"));
+        QTRY_COMPARE(plugins.sections().size(), 1);
+        QCOMPARE(count(), 1);
+        plugins.rest();
+        QTest::qWait(5500);
+        QCOMPARE(count(), 1);
+        // What it said last still shows as the next window opens.
+        QCOMPARE(plugins.sections().size(), 1);
+        plugins.wake();
+        QTRY_COMPARE(count(), 2);
+        QTRY_COMPARE_WITH_TIMEOUT(count(), 3, 8000);
+    }
+
     void pluginsReadTheirManifests()
     {
         QString error;

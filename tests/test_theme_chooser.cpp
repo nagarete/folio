@@ -1561,6 +1561,20 @@ private slots:
             QVERIFY2(r.err.contains("usage: folio"), r.err.constData());
         }
 
+        // With no Folio running, `--quit` has nothing to do, display or not.
+        // (The bus is one that isn't there, so it can't reach the user's.)
+        {
+            const auto bus = envGuard("DBUS_SESSION_BUS_ADDRESS", QByteArray("unix:path=/nonexistent-folio-dbus"));
+            const auto r = run({"--quit"}, true);
+            QVERIFY(r.finished);
+            QCOMPARE(r.code, 0);
+            QVERIFY2(r.err.isEmpty(), r.err.constData());
+            const auto instance = envGuard("FOLIO_INSTANCE", QByteArray("not.a.word"));
+            const auto refused = run({"--quit"}, true);
+            QCOMPARE(refused.code, 1);
+            QVERIFY2(refused.err.contains("FOLIO_INSTANCE"), refused.err.constData());
+        }
+
         // Subcommand help, unknown option rejection, and `--` end-of-options handling.
         {
             const auto r = run({"preview", "--help"}, true);

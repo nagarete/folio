@@ -1,28 +1,45 @@
 #include "filemanager1.h"
 
 #include <QDBusConnection>
+#include <QDBusConnectionInterface>
+#include <QDBusReply>
 #include <QDir>
 #include <QFileInfo>
 #include <QUrl>
 
 #include "backend.h"
+#include "instance.h"
 #include "windows.h"
 
 FileManager1::FileManager1(Windows *windows) : QDBusAbstractAdaptor(windows), m_windows(windows) {}
 
-bool FileManager1::registerOn(Windows *windows) {
+static const QString kPath = QStringLiteral("/org/freedesktop/FileManager1");
+
+static QString busName() {
+    return Instance::busName(QStringLiteral("org.freedesktop.FileManager1"));
+}
+
+bool FileManager1::registerOn(Windows *windows, bool queue) {
     QDBusConnection bus = QDBusConnection::sessionBus();
     if (!bus.isConnected())
         return false;
     auto *adaptor = new FileManager1(windows);
-    const QString path = QStringLiteral("/org/freedesktop/FileManager1");
-    if (bus.registerObject(path, windows)) {
-        if (bus.registerService(QStringLiteral("org.freedesktop.FileManager1")))
+    if (bus.registerObject(kPath, windows)) {
+        const auto unowned = queue ? QDBusConnectionInterface::QueueService : QDBusConnectionInterface::DontQueueService;
+        const QDBusReply<QDBusConnectionInterface::RegisterServiceReply> reply =
+            bus.interface()->registerService(busName(), unowned);
+        if (reply.isValid() && reply.value() != QDBusConnectionInterface::ServiceNotRegistered)
             return true;
-        bus.unregisterObject(path);
+        bus.unregisterObject(kPath);
     }
     delete adaptor;
     return false;
+}
+
+void FileManager1::unregister() {
+    QDBusConnection bus = QDBusConnection::sessionBus();
+    bus.unregisterService(busName());
+    bus.unregisterObject(kPath);
 }
 
 // Folio shows one place at a time: the first local file or folder asked for.

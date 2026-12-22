@@ -15,8 +15,10 @@ public:
     explicit FileManager1(Windows *windows);
 
     // Claims the bus name and object path; when another file manager holds
-    // the name, folio runs without it.
-    static bool registerOn(Windows *windows);
+    // the name, folio runs without it. With `queue`, it waits in line and
+    // takes over when that one quits.
+    static bool registerOn(Windows *windows, bool queue = false);
+    static void unregister();
 
 public slots:
     void ShowFolders(const QStringList &uris, const QString &startupId);

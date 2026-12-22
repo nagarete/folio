@@ -546,6 +546,18 @@ void Plugins::refresh() {
     reload(true);
 }
 
+void Plugins::rest() {
+    m_resting = true;
+    for (QTimer *timer : std::as_const(m_timers))
+        timer->stop();
+}
+
+void Plugins::wake() {
+    if (!std::exchange(m_resting, false))
+        return;
+    refresh();
+}
+
 void Plugins::setLanguage(const QString &language) {
     if (language == m_language)
         return;
@@ -595,7 +607,8 @@ void Plugins::apply(const QList<Manifest> &manifests) {
         auto *timer = new QTimer(this);
         timer->setInterval(m.every * 1000);
         connect(timer, &QTimer::timeout, this, [this, id = m.id] { poll(id); });
-        timer->start();
+        if (!m_resting)
+            timer->start();
         m_timers.insert(m.id, timer);
     }
     // What plugins that went away printed goes with them.

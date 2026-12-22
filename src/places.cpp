@@ -164,6 +164,20 @@ void Places::refresh() {
         emit changed();
 }
 
+void Places::rest() {
+    m_resting = true;
+    m_poll.stop();
+}
+
+void Places::wake() {
+    if (!std::exchange(m_resting, false))
+        return;
+    if (m_realHome)
+        m_poll.start();
+    // Once the window waking it is on its way to the screen.
+    QTimer::singleShot(0, this, &Places::refresh);
+}
+
 QString Places::userDirectory(int location, const QString &fallback) const {
     if (m_realHome) {
         const QString path = QStandardPaths::writableLocation(QStandardPaths::StandardLocation(location));

@@ -34,6 +34,12 @@ Files (`folio`) is Omarchy's file manager. It's one quiet window that follows yo
 | Tab, Shift+Tab | Sidebar, panes and details |
 | ? | Every other shortcut |
 
+## Staying ready
+
+Folio keeps running after its last window closes, so the next one opens at once: from the launcher, `folio [PATH]`, another app's "Show in folder" or its Open and Save dialogs. With no window open it polls nothing. `folio --quit` closes its windows and ends it, and an update replaces it by itself.
+
+To run a build beside the installed Folio, give it a name: `FOLIO_INSTANCE=test build/folio`. Its D-Bus names end in `.test` and its windows' app ids in `-test`, so the two don't answer for each other.
+
 ## Open and save dialogs
 
 Files can also be the Open and Save dialog in other apps. `folio chooser` is a file chooser for xdg-desktop-portal, which apps like Firefox, Chromium and every Flatpak ask for their dialogs. To use it, put this in `~/.config/xdg-desktop-portal/hyprland-portals.conf`:
