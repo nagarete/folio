@@ -4538,7 +4538,6 @@ private slots:
                 }
                 property var places: QtObject {
                     function isPinned() { return false }
-                    function hiddenFromHome() { return false }
                 }
                 FileMenu { id: menu }
                 function inspect(target, folder, details) {
