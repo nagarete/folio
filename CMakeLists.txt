@@ -15,6 +15,17 @@ if(NOT CMAKE_BUILD_TYPE)
   set(CMAKE_BUILD_TYPE Release)
 endif()
 
+# Reuse objects another checkout or an earlier build already compiled, when
+# ccache is installed. Paths are hashed relative to the source folder, so
+# worktrees share them.
+if(NOT CMAKE_CXX_COMPILER_LAUNCHER)
+  find_program(CCACHE_PROGRAM ccache)
+  if(CCACHE_PROGRAM)
+    set(CMAKE_CXX_COMPILER_LAUNCHER ${CMAKE_COMMAND} -E env
+      CCACHE_BASEDIR=${CMAKE_SOURCE_DIR} CCACHE_NOHASHDIR=1 ${CCACHE_PROGRAM})
+  endif()
+endif()
+
 # The tests are built unless -DBUILD_TESTING=OFF, which a package can pass
 # to build Folio alone, without Qt Test.
 option(BUILD_TESTING "Build the tests" ON)
